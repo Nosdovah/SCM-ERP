@@ -56,7 +56,7 @@ export default function Sidebar({ currentView, setCurrentView, language }) {
         </div>
 
         <div className={`nav-item ${currentView === 'analytics' ? 'active' : ''}`} id="tour-sidebar-analytics" onClick={() => setCurrentView('analytics')}>
-          <LayoutDashboard size={18} /> {isId ? 'Lead Time Analytics' : 'Lead Time Analytics'}
+          <LayoutDashboard size={18} /> {isId ? 'Real-Time KPI Dashboard' : 'Real-Time KPI Dashboard'}
         </div>
 
         {/* SECTION 3: PUSAT BANTUAN & PENGATURAN */}

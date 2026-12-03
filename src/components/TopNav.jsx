@@ -88,7 +88,7 @@ export default function TopNav({ currentView, setCurrentView, handleLogout, sess
       case 'managerial':
         return language === 'id' ? 'Laporan Manajerial & Kinerja Staf' : 'Managerial & Worker Performance';
       case 'analytics':
-        return language === 'id' ? 'Lead Time Analytics Dashboard' : 'Lead Time Analytics Dashboard';
+        return language === 'id' ? 'Real-Time KPI Dashboard' : 'Real-Time KPI Dashboard';
       case 'help':
         return language === 'id' ? 'Kamus Terminologi & Panduan Sistem' : 'Dictionary & Help Center';
       case 'settings':
