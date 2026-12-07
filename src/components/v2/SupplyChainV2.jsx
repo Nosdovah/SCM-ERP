@@ -127,11 +127,13 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
   const [newReturnForm, setNewReturnForm] = useState({
     po_reference: '',
     supplier_name: '',
+    product_sku: '',
     item_name: '',
     qty: 1,
-    reason: '',
-    refund_amount: 0
+    unit_cost: 0,
+    reason: ''
   });
+  const [returnError, setReturnError] = useState(null);
 
   // Inbound QC modal
   const [showQCModal, setShowQCModal] = useState(false);
@@ -283,72 +285,80 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
   };
 
   // Flow #11 Inbound Return Handlers
-  const handleCreateInboundReturn = (e) => {
+  const handleCreateInboundReturn = async (e) => {
     e.preventDefault();
+    setReturnError(null);
+
+    // A return without SKU / qty / value posts a ledger row of qty −1 at cost 0,
+    // so inventory value never drops and COGS stays wrong (QA Round 4 §7.1).
+    // Validate here AND on the server; the UI must not be the only gate.
+    const sku = String(newReturnForm.product_sku || '').trim();
+    const qty = Number(newReturnForm.qty);
+    const prod = products.find(p => p.sku === sku);
+    const unitCost = Number(newReturnForm.unit_cost) || Number(prod?.cost_price) || 0;
+
+    if (!sku) return setReturnError(isId ? 'Pilih SKU barang yang diretur.' : 'Select the SKU being returned.');
+    if (!Number.isFinite(qty) || qty <= 0) return setReturnError(isId ? 'Qty harus lebih besar dari 0.' : 'Qty must be greater than 0.');
+    if (unitCost <= 0) return setReturnError(isId ? 'Nilai unit (HPP) wajib diisi.' : 'Unit cost is required.');
+
     const nextRetNum = `RET-IN-2026-${String(inboundReturns.length + 1).padStart(3, '0')}`;
-    const newRet = {
-      id: `ret-in-${Date.now()}`,
+    const draft = {
       ret_number: nextRetNum,
+      rtv_number: nextRetNum,
       po_reference: newReturnForm.po_reference,
+      po_number: newReturnForm.po_reference,
       supplier_name: newReturnForm.supplier_name,
-      item_name: newReturnForm.item_name,
-      qty: Number(newReturnForm.qty) || 1,
+      product_sku: sku,
+      item_name: prod?.name || newReturnForm.item_name || sku,
+      qty,
+      unit_cost: unitCost,
       reason: newReturnForm.reason,
       status: 'DRAFT',
       shipped_at: null,
-      refund_amount: Number(newReturnForm.refund_amount) || 0,
+      refund_amount: unitCost * qty,
       credit_note_no: null
     };
 
-    const updated = [newRet, ...inboundReturns];
-    setInboundReturns(updated);
-    apiService.scm.createRTV(newRet);
     try {
-      localStorage.setItem('moai_v2_inbound_returns', JSON.stringify(updated));
+      const created = await apiService.scm.createRTV(draft);
+      const saved = created?.rtv || { ...draft, id: `ret-in-${Date.now()}` };
+      setInboundReturns([saved, ...inboundReturns]);
+      setReturnSuccessBanner(
+        isId
+          ? `Draft Retur Pembelian ${saved.rtv_number || nextRetNum} berhasil dibuat (${qty} × Rp ${unitCost.toLocaleString('id-ID')} = Rp ${(unitCost * qty).toLocaleString('id-ID')}).`
+          : `Inbound Return ${saved.rtv_number || nextRetNum} draft created (${qty} × Rp ${unitCost.toLocaleString('id-ID')}).`
+      );
+      setNewReturnForm({ po_reference: '', supplier_name: '', product_sku: '', item_name: '', qty: 1, unit_cost: 0, reason: '' });
     } catch (err) {
-      console.error('Failed to save inbound return', err);
+      setReturnError((isId ? 'Gagal membuat retur: ' : 'Failed to create return: ') + (err?.message || 'unknown error'));
     }
-
-    setReturnSuccessBanner(
-      isId
-        ? `Draft Retur Pembelian ${nextRetNum} berhasil dibuat! Siap dikirimkan kembali ke supplier.`
-        : `Inbound Return ${nextRetNum} draft created! Ready to ship back to supplier.`
-    );
   };
 
-  const handleShipInboundReturn = (retId) => {
-    const updated = inboundReturns.map(r => {
-      if (r.id === retId) {
-        return {
-          ...r,
-          status: 'SHIPPED',
-          shipped_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
-          credit_note_no: `CN-VEND-${Math.floor(100 + Math.random() * 900)}`
-        };
+  const handleShipInboundReturn = async (retId) => {
+    // Server is the source of truth: it posts RTV_OUT, decrements stock and
+    // applies the vendor credit note to the AP bill. Previously the client
+    // invented the credit-note number locally, so the payable never moved
+    // (QA Round 4 §7.2).
+    try {
+      const result = await apiService.scm.shipRTV(retId);
+      if (!result || !result.success) {
+        throw new Error(result?.error || 'ship failed');
       }
-      return r;
-    });
+      const shipped = result.rtv || {};
+      setInboundReturns(prev => prev.map(r => (r.id === retId
+        ? { ...r, ...shipped, status: 'SHIPPED' }
+        : r)));
 
-    setInboundReturns(updated);
-    // Persist to the server — this was previously a localStorage-only write, so
-    // the shipment vanished on refresh / was invisible to other devices.
-    apiService.scm.shipRTV(retId).then(result => {
-      if (result && result.success) {
-        try {
-          localStorage.setItem('moai_v2_inbound_returns', JSON.stringify(updated));
-        } catch (err) {
-          console.debug(err);
-        }
-      } else {
-        console.warn('[SCM] shipRTV failed — return not persisted server-side', result);
-      }
-    });
-
-    setReturnSuccessBanner(
-      isId
-        ? `Retur Pembelian dikirim ke supplier! Movement RET_OUT (-) diposting dan Credit Note pemotong utang AP telah diterbitkan.`
-        : `Inbound Return shipped! Movement RET_OUT (-) posted and AP credit note issued.`
-    );
+      const note = shipped.credit_note_no || '-';
+      const credit = Number(result.credit_applied) || 0;
+      setReturnSuccessBanner(
+        isId
+          ? `Retur ${shipped.rtv_number || retId} dikirim. Movement RTV_OUT diposting, stok berkurang, Credit Note ${note} diterbitkan${credit > 0 ? ` dan memotong AP Bill sebesar Rp ${credit.toLocaleString('id-ID')}` : ''}.`
+          : `Return ${shipped.rtv_number || retId} shipped. RTV_OUT posted, stock reduced, credit note ${note} issued${credit > 0 ? ` and applied to the AP bill (Rp ${credit.toLocaleString('id-ID')})` : ''}.`
+      );
+    } catch (err) {
+      setReturnError((isId ? 'Gagal mengirim retur: ' : 'Failed to ship return: ') + (err?.message || 'unknown error'));
+    }
   };
 
   return (
@@ -687,15 +697,19 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
             <h4 style={{ margin: '0 0 1rem 0', fontWeight: '700', color: 'var(--primary-color)' }}>
               {isId ? 'Terbitkan Retur Pembelian ke Supplier (Flow #11)' : 'Create Inbound Return Order'}
             </h4>
-            <form onSubmit={handleCreateInboundReturn} style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr) auto', gap: '0.85rem', alignItems: 'flex-end' }}>
+            <form onSubmit={handleCreateInboundReturn} style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.85rem', alignItems: 'flex-end' }}>
               <div>
                 <label style={{ fontSize: '0.75rem', fontWeight: '700', color: 'var(--text-muted)' }}>Referensi PO</label>
                 <select
                   id="ret-po-ref"
                   value={newReturnForm.po_reference}
-                  onChange={e => setNewReturnForm({ ...newReturnForm, po_reference: e.target.value })}
+                  onChange={e => {
+                    const po = purchaseOrders.find(p => p.po_number === e.target.value);
+                    setNewReturnForm({ ...newReturnForm, po_reference: e.target.value, supplier_name: po?.supplier_name || newReturnForm.supplier_name });
+                  }}
                   style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', marginTop: '0.25rem' }}
                 >
+                  <option value="">— Pilih PO —</option>
                   {purchaseOrders.map(p => (
                     <option key={p.id} value={p.po_number}>{p.po_number} ({p.supplier_name})</option>
                   ))}
@@ -715,6 +729,57 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
               </div>
 
               <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '700', color: 'var(--text-muted)' }}>Item / SKU yang Diretur *</label>
+                <select
+                  id="ret-sku"
+                  required
+                  value={newReturnForm.product_sku}
+                  onChange={e => {
+                    const prod = products.find(p => p.sku === e.target.value);
+                    setNewReturnForm({
+                      ...newReturnForm,
+                      product_sku: e.target.value,
+                      item_name: prod?.name || '',
+                      unit_cost: Number(prod?.cost_price) || 0
+                    });
+                  }}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', marginTop: '0.25rem' }}
+                >
+                  <option value="">— Pilih SKU —</option>
+                  {products.map(p => <option key={p.sku} value={p.sku}>{p.sku} · {p.name}</option>)}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '700', color: 'var(--text-muted)' }}>Qty Retur *</label>
+                <input
+                  id="ret-qty"
+                  type="number"
+                  min="1"
+                  required
+                  value={newReturnForm.qty}
+                  onChange={e => setNewReturnForm({ ...newReturnForm, qty: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', marginTop: '0.25rem' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '700', color: 'var(--text-muted)' }}>Nilai Unit / HPP (Rp) *</label>
+                <input
+                  id="ret-unit-cost"
+                  type="number"
+                  min="1"
+                  required
+                  value={newReturnForm.unit_cost}
+                  onChange={e => setNewReturnForm({ ...newReturnForm, unit_cost: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', marginTop: '0.25rem' }}
+                />
+                <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                  Nilai pengembalian: <strong>Rp {((Number(newReturnForm.qty) || 0) * (Number(newReturnForm.unit_cost) || 0)).toLocaleString('id-ID')}</strong>
+                </p>
+              </div>
+
+              <div>
                 <label style={{ fontSize: '0.75rem', fontWeight: '700', color: 'var(--text-muted)' }}>Alasan Retur / Cacat</label>
                 <input
                   id="ret-reason"
@@ -726,13 +791,18 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                 />
               </div>
 
-              <button
-                id="btn-create-inbound-return"
-                type="submit"
-                style={{ backgroundColor: '#be123c', color: '#ffffff', border: 'none', padding: '0.55rem 1rem', borderRadius: '0.375rem', fontWeight: '700', fontSize: '0.85rem', cursor: 'pointer', height: 'fit-content' }}
-              >
-                + Buat Draft Retur
-              </button>
+              <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+                <button
+                  id="btn-create-inbound-return"
+                  type="submit"
+                  style={{ backgroundColor: '#be123c', color: '#ffffff', border: 'none', padding: '0.55rem 1rem', borderRadius: '0.375rem', fontWeight: '700', fontSize: '0.85rem', cursor: 'pointer' }}
+                >
+                  + Buat Draft Retur
+                </button>
+                {returnError && (
+                  <span id="ret-error" style={{ color: '#b91c1c', fontSize: '0.8rem', fontWeight: '600' }}>{returnError}</span>
+                )}
+              </div>
             </form>
           </div>
 

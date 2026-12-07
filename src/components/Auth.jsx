@@ -47,7 +47,7 @@ export default function Auth({ onGoToHelp, onDemoLogin }) {
     if (authMode === 'login') {
       const { ok, data } = await authApi('/api/auth/login', { email, password });
       if (!ok) error = data.error || 'Login failed';
-      else if (onDemoLogin) onDemoLogin({ user: (data.user || data.session?.user) });
+      else if (onDemoLogin) onDemoLogin({ user: (data.user || data.session?.user), token: (data.session?.token || data.token) });
     } else if (authMode === 'signup') {
       if (!company.trim()) {
         setAuthError("Company name is required");
@@ -57,7 +57,7 @@ export default function Auth({ onGoToHelp, onDemoLogin }) {
       const companyNameStr = company.trim().toUpperCase();
       const { ok, data } = await authApi('/api/auth/register', { email, password, company_name: companyNameStr, role });
       if (!ok) error = data.error || 'Registration failed';
-      else if (onDemoLogin) onDemoLogin({ user: (data.user || data.session?.user) });
+      else if (onDemoLogin) onDemoLogin({ user: (data.user || data.session?.user), token: (data.session?.token || data.token) });
     } else if (authMode === 'forgot_password') {
       const { ok, data } = await authApi('/api/auth/forgot-password', { email, redirectTo: window.location.origin });
       if (!ok) error = data.error || 'Reset failed';

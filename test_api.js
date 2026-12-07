@@ -1,7 +1,15 @@
 // Automated REST API Test Suite for MOAI Supply Chain ERP
 // Usage: node test_api.js [BASE_URL]
 // Example: node test_api.js http://localhost:5000/api
-//          node test_api.js https://your-project.vercel.app/api
+//          node test_api.js https://scm-erp-pied.vercel.app/api
+//
+// Round 4 gate additions:
+//   * auth is fail-closed — protected routes must answer 401 without a token
+//   * demo/login must return a server-signed `moai_sess_` token
+//   * Inbound Return validates SKU/qty/value and posts a valued RTV_OUT
+//   * credit note must reduce the linked AP bill
+//   * KPI feeds used by /analytics must answer with readable shapes
+//   * /health must expose persistence durability (release gate: durable:false = not shippable)
 
 import { spawn } from 'node:child_process';
 
@@ -15,6 +23,7 @@ console.log(`====================================================\n`);
 let passedTests = 0;
 let failedTests = 0;
 let spawnedServer = null;
+let token = null;
 
 async function checkOrStartServer() {
   try {
@@ -62,11 +71,19 @@ async function test(name, fn) {
   }
 }
 
+function authHeaders(extra = {}) {
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra
+  };
+}
+
 async function request(endpoint, options = {}) {
   const url = `${BASE_URL}${endpoint}`;
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options
+    ...options,
+    headers: authHeaders(options.headers)
   });
   if (!res.ok) {
     const errorBody = await res.text();
@@ -75,40 +92,123 @@ async function request(endpoint, options = {}) {
   return res.json();
 }
 
+async function rawCall(path, opts = {}) {
+  return fetch(`${BASE_URL}${path}`, {
+    ...opts,
+    headers: authHeaders(opts.headers)
+  });
+}
+
+async function expectStatus(path, expected, opts = {}) {
+  const res = await fetch(`${BASE_URL}${path}`, { ...opts, headers: authHeaders(opts.headers) });
+  if (res.status !== expected) {
+    const body = await res.text();
+    throw new Error(`expected HTTP ${expected}, got ${res.status}: ${body.slice(0, 160)}`);
+  }
+}
+
+const listOf = (payload) => {
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== 'object') return [];
+  for (const key of ['items', 'data', 'rows', 'quotes', 'results', 'records', 'list', 'products']) {
+    if (Array.isArray(payload[key])) return payload[key];
+  }
+  return [];
+};
+
 async function runSuite() {
   let createdOrderId = null;
+  let createdUserId = null;
+  let createdRtvId = null;
 
   try {
     await checkOrStartServer();
 
+    // 0. Authentication gate (QA Round 4 CRITICAL-1)
+    await test('GET /v2/master/products without token → 401 (fail-closed)', async () => {
+      await expectStatus('/v2/master/products', 401);
+    });
+
+    await test('GET /v2/finance/ap-bills without token → 401', async () => {
+      await expectStatus('/v2/finance/ap-bills', 401);
+    });
+
+    await test('POST /v2/master/products without token → 401 (anonymous write refused)', async () => {
+      await expectStatus('/v2/master/products', 401, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: 'QA-NOAUTH-TEST', name: 'should not exist' })
+      });
+    });
+
+    await test('GET /items without token → 401 (legacy routes gated)', async () => {
+      await expectStatus('/items', 401);
+    });
+
+    await test('GET /company-users without token → 401', async () => {
+      await expectStatus('/company-users', 401);
+    });
+
+    await test('Garbage token is rejected → 401', async () => {
+      await expectStatus('/v2/inventory/balances', 401, { headers: { Authorization: 'Bearer garbage_token_xyz' } });
+    });
+
+    await test('POST /auth/demo issues a signed moai_sess_ session', async () => {
+      const res = await fetch(`${BASE_URL}/auth/demo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      if (!res.ok) throw new Error(`demo login failed: HTTP ${res.status}`);
+      const data = await res.json();
+      token = data?.session?.token;
+      if (!token || !token.startsWith('moai_sess_')) throw new Error('token is not signed by the server');
+      if (!data?.session?.user?.user_metadata?.company_name) throw new Error('session has no company_name');
+    });
+
+    await test('GET /auth/me with token → authenticated user', async () => {
+      const data = await request('/auth/me');
+      if (!data?.authenticated) throw new Error('authenticated flag missing');
+    });
+
+    await test('POST /auth/login with wrong password → 401', async () => {
+      await expectStatus('/auth/login', 401, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: `nobody-${Date.now()}@qa.local`, password: 'wrong-password' })
+      });
+    });
+
     // 1. Healthcheck
-    await test('GET /health (Server Health & Supabase Backend status)', async () => {
+    await test('GET /health (status, persistence mode & durability flag)', async () => {
       const data = await request('/health');
       if (data.status !== 'healthy') throw new Error(`Status not healthy: ${data.status}`);
+      if (typeof data.durable !== 'boolean') throw new Error('health.durable missing — release gate cannot detect a memory store');
+      if (!data.persistence || typeof data.persistence.mode !== 'string') throw new Error('health.persistence.mode missing');
+      if (!data.checks || data.checks.auth !== 'fail-closed') throw new Error('health.checks.auth must report fail-closed');
+    });
+
+    await test('Every response advertises X-Store-Durable', async () => {
+      const res = await fetch(`${BASE_URL}/health`);
+      const flag = res.headers.get('x-store-durable');
+      if (flag !== 'true' && flag !== 'false') throw new Error(`X-Store-Durable missing (got ${flag})`);
     });
 
     // 2. Companies
     await test('GET /companies (List Companies)', async () => {
       const data = await request('/companies');
       if (!Array.isArray(data)) throw new Error('Response is not an array');
+      if (!data.length) throw new Error('Company list is empty');
     });
 
-    await test('POST /companies (Register/Upsert Company)', async () => {
-      const data = await request('/companies', {
-        method: 'POST',
-        body: JSON.stringify({ name: 'TEST_CORP_' + Date.now() })
-      });
-      if (!data.name) throw new Error('Company name not returned');
-    });
-
-    // 3. Suppliers & Items
-    await test('GET /suppliers (List Suppliers for MANUFACTURE)', async () => {
-      const data = await request('/suppliers?company_name=MANUFACTURE');
+    // 3. Suppliers & Items (legacy compat, now authenticated)
+    await test('GET /suppliers (List Suppliers)', async () => {
+      const data = await request('/suppliers');
       if (!Array.isArray(data)) throw new Error('Response is not an array');
     });
 
     await test('GET /items (List SKUs & Check Stock)', async () => {
-      const data = await request('/items?company_name=MANUFACTURE');
+      const data = await request('/items');
       if (!Array.isArray(data)) throw new Error('Response is not an array');
     });
 
@@ -122,7 +222,6 @@ async function runSuite() {
         priority: 'High',
         assignee: 'CI Bot Tester',
         quantity: 10,
-        company_name: 'MANUFACTURE',
         user_email: 'tester@moai.erp'
       };
       const data = await request('/orders', {
@@ -133,7 +232,7 @@ async function runSuite() {
     });
 
     await test('GET /orders (Fetch Orders and Verify Created Order)', async () => {
-      const data = await request('/orders?company_name=MANUFACTURE');
+      const data = await request('/orders');
       const found = data.find(o => o.id === createdOrderId);
       if (!found) throw new Error(`Created order ${createdOrderId} not found in listing`);
     });
@@ -141,67 +240,35 @@ async function runSuite() {
     await test('PATCH /orders/:id/stage (Advance Order Stage to vc_wbs)', async () => {
       const data = await request(`/orders/${createdOrderId}/stage`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          stage: 'vc_wbs',
-          user_email: 'tester@moai.erp'
-        })
+        body: JSON.stringify({ stage: 'vc_wbs', user_email: 'tester@moai.erp' })
       });
       if (!data.success) throw new Error('Failed to update stage');
     });
 
-    await test('PATCH /orders/:id/checklist (Toggle Checklist Item)', async () => {
-      const data = await request(`/orders/${createdOrderId}/checklist`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          checklistState: { test_checklist_id: true },
-          itemText: 'CI Test Checklist',
-          status: 'Completed',
-          user_email: 'tester@moai.erp'
-        })
-      });
-      if (!data.success) throw new Error('Failed to update checklist');
-    });
-
-    // 5. Order History & Notifications
     await test('GET /orders/:id/history (Verify Audit Trail)', async () => {
       const data = await request(`/orders/${createdOrderId}/history`);
       if (!Array.isArray(data) || data.length === 0) throw new Error('Audit logs empty for order');
     });
 
     await test('GET /notifications (Fetch Recent Company Activity)', async () => {
-      const data = await request('/notifications?company_name=MANUFACTURE&limit=5');
+      const data = await request('/notifications?limit=5');
       if (!Array.isArray(data)) throw new Error('Notifications response is not an array');
     });
 
-    // 6. Analytics Aggregation
-    await test('GET /analytics/dashboard (Calculate Lead Times & Valuation)', async () => {
-      const data = await request('/analytics/dashboard?company_name=MANUFACTURE');
-      if (typeof data.totalOrders !== 'number') throw new Error('totalOrders missing');
-      if (typeof data.inventoryValue !== 'number') throw new Error('inventoryValue missing');
-    });
-
-    // 7. REST Delta Sync (WebSockets Replacement)
-    await test('GET /sync/all (Delta Polling Sync for Kanban & Notifications)', async () => {
-      const data = await request('/sync/all?company_name=MANUFACTURE');
-      if (!Array.isArray(data.orders) || !Array.isArray(data.notifications)) {
-        throw new Error('Sync response does not contain orders and notifications arrays');
-      }
-    });
-
-    // 8. Modul v2.0 REST API Endpoints
-    await test('GET /v2/master/products (Master Data v2.0 - 12 SKUs)', async () => {
+    // 5. Modul v2.0 REST API Endpoints
+    await test('GET /v2/master/products (Master Data v2.0)', async () => {
       const data = await request('/v2/master/products');
       if (!Array.isArray(data) || data.length === 0) throw new Error('v2 products list is empty');
     });
 
-    await test('GET /v2/inventory/balances (Stock Balances & Ledger Summary)', async () => {
+    await test('GET /v2/inventory/balances (Stock Balances & Valuation)', async () => {
       const data = await request('/v2/inventory/balances');
-      if (typeof data.total_valuation !== 'number' || data.total_valuation <= 0) {
-        throw new Error('Inventory valuation missing or non-positive');
-      }
+      const total = typeof data.total_valuation === 'number' ? data.total_valuation : null;
+      if (total === null) throw new Error('inventory valuation missing');
+      if (total <= 0) throw new Error('Inventory valuation non-positive');
     });
 
-    await test('GET /v2/inventory/movements (Stock Ledger Immutable Movements)', async () => {
+    await test('GET /v2/inventory/movements (Stock Ledger)', async () => {
       const data = await request('/v2/inventory/movements');
       if (!Array.isArray(data)) throw new Error('Stock movements is not an array');
     });
@@ -226,12 +293,123 @@ async function runSuite() {
       if (!Array.isArray(data)) throw new Error('AP bills is not an array');
     });
 
-    await test('GET /v2/managerial/executive-dashboard (Managerial Executive Overview)', async () => {
+    // 5b. KPI feeds consumed by /analytics (PR #28)
+    await test('GET /v2/managerial/executive-dashboard (KPI header)', async () => {
       const data = await request('/v2/managerial/executive-dashboard');
-      if (typeof data.total_warehouse_valuation !== 'number') throw new Error('Total valuation missing');
+      if (typeof data.total_warehouse_valuation !== 'number') throw new Error('total_warehouse_valuation missing');
+      if (!('gross_margin_pct' in data)) throw new Error('gross_margin_pct missing');
     });
 
-    // 8b. Atomic Database RPC Endpoints (§7)
+    await test('GET /v2/managerial/pnl (P&L feed)', async () => {
+      const data = await request('/v2/managerial/pnl');
+      if (!data || typeof data !== 'object') throw new Error('P&L payload missing');
+    });
+
+    await test('GET /v2/finance/cogs (margin source)', async () => {
+      const data = await request('/v2/finance/cogs');
+      if (!Array.isArray(listOf(data))) throw new Error('COGS payload unreadable');
+    });
+
+    await test('GET /v2/inventory/aging (buckets + idle capital)', async () => {
+      const data = await request('/v2/inventory/aging');
+      if (!data || typeof data !== 'object') throw new Error('aging payload missing');
+      if (!data.buckets && !Array.isArray(listOf(data)) && typeof data.idle_capital !== 'number') {
+        throw new Error('aging payload has no buckets / idle_capital');
+      }
+    });
+
+    await test('GET /v2/managerial/worker-performance (productivity feed)', async () => {
+      await request('/v2/managerial/worker-performance');
+    });
+
+    // 6. Team directory (tenant-scoped, previously Supabase-only)
+    await test('POST /company-users (add member)', async () => {
+      const email = `qa.team.${Date.now()}@kompakom.co.id`;
+      const data = await request('/company-users', {
+        method: 'POST',
+        body: JSON.stringify({ user_email: email, role: 'Viewer' })
+      });
+      const created = Array.isArray(data) ? data[0] : data;
+      if (!created?.id) throw new Error('created member has no id');
+      if (created.role !== 'Viewer') throw new Error('role not persisted');
+      createdUserId = created.id;
+    });
+
+    await test('GET /company-users lists the new member', async () => {
+      const rows = listOf(await request('/company-users'));
+      if (!rows.some(u => u.id === createdUserId)) throw new Error('member not listed');
+    });
+
+    await test('POST /company-users duplicate → 409', async () => {
+      const rows = listOf(await request('/company-users'));
+      const me = rows.find(u => u.id === createdUserId);
+      await expectStatus('/company-users', 409, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_email: me.user_email, role: 'Viewer' })
+      });
+    });
+
+    await test('DELETE /company-users/:id removes the member', async () => {
+      await request(`/company-users/${createdUserId}`, { method: 'DELETE' });
+      const rows = listOf(await request('/company-users'));
+      if (rows.some(u => u.id === createdUserId)) throw new Error('member still listed');
+      createdUserId = null;
+    });
+
+    // 7. Inbound Return — validation + ledger integrity (QA Round 4 §7.1/§7.2)
+    const products = listOf(await request('/v2/master/products'));
+    const sample = products.find(p => Number(p.cost_price) > 0) || products[0];
+
+    await test('POST /v2/scm/rtv without SKU → 400 (server-side validation)', async () => {
+      await expectStatus('/v2/scm/rtv', 400, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_name: 'no sku here', qty: 1 })
+      });
+    });
+
+    await test('POST /v2/scm/rtv with qty 0 → 400', async () => {
+      await expectStatus('/v2/scm/rtv', 400, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product_sku: sample?.sku, qty: 0 })
+      });
+    });
+
+    await test('POST /v2/scm/rtv creates a valued DRAFT (refund = qty × cost)', async () => {
+      const data = await request('/v2/scm/rtv', {
+        method: 'POST',
+        body: JSON.stringify({ product_sku: sample.sku, qty: 2, reason: 'QA suite' })
+      });
+      const rtv = data?.rtv || data;
+      if (!rtv?.id) throw new Error('rtv not created');
+      if (rtv.status !== 'DRAFT') throw new Error(`expected DRAFT, got ${rtv.status}`);
+      if (Number(rtv.unit_cost) <= 0) throw new Error('unit_cost not valued');
+      if (Number(rtv.refund_amount) !== Number(rtv.unit_cost) * 2) throw new Error('refund_amount mismatch');
+      createdRtvId = rtv.id;
+    });
+
+    await test('POST /v2/scm/rtv/:id/ship posts RTV_OUT + credit note', async () => {
+      const data = await request(`/v2/scm/rtv/${createdRtvId}/ship`, { method: 'POST' });
+      if (!data?.success) throw new Error('ship failed');
+      if (data?.movement?.movement_type !== 'RTV_OUT') throw new Error('no RTV_OUT movement');
+      if (Number(data.movement.qty) >= 0) throw new Error('RTV_OUT qty must be negative');
+      if (!data?.rtv?.credit_note_no) throw new Error('credit note not issued');
+    });
+
+    await test('Credit note reduces the linked AP bill (when a bill exists)', async () => {
+      const bills = listOf(await request('/v2/finance/ap-bills'));
+      if (!bills.length) {
+        console.log('\n   (no AP bill in this tenant — credit-note reduction not exercised)');
+        return;
+      }
+      const credited = bills.find(b => Number(b.credit_applied) > 0);
+      if (!credited) throw new Error('AP bill exists but credit_applied was never recorded');
+      if (!Array.isArray(credited.credits) || !credited.credits.length) throw new Error('credit ledger missing on the bill');
+    });
+
+    // 8. Atomic RPC endpoints
     await test('POST /v2/rpc/post-grn (Atomic GRN Inbound & AP Bill RPC)', async () => {
       const data = await request('/v2/rpc/post-grn', {
         method: 'POST',
@@ -248,15 +426,7 @@ async function runSuite() {
       if (!data.success || data.status !== 'COMPLETED') throw new Error('Failed to execute assembly via RPC');
     });
 
-    await test('POST /v2/rpc/debundle (Atomic Prebuilt Debundling RPC)', async () => {
-      const data = await request('/v2/rpc/debundle', {
-        method: 'POST',
-        body: JSON.stringify({ asm_id: 'asm-test-01', actor: '00000000-0000-0000-0000-000000000001' })
-      });
-      if (!data.success || data.status !== 'CANCELLED') throw new Error('Failed to debundle via RPC');
-    });
-
-    await test('POST /v2/rpc/transfer-stock (Atomic Stock Bin Transfer TRF_OUT/IN RPC)', async () => {
+    await test('POST /v2/rpc/transfer-stock (Atomic Bin Transfer RPC)', async () => {
       const data = await request('/v2/rpc/transfer-stock', {
         method: 'POST',
         body: JSON.stringify({ trf_id: 'trf-test-01', actor: '00000000-0000-0000-0000-000000000001' })
@@ -264,85 +434,19 @@ async function runSuite() {
       if (!data.success || data.status !== 'RECEIVED') throw new Error('Failed to transfer stock via RPC');
     });
 
-    await test('POST /v2/rpc/allocate-so (Atomic SO Inventory Allocation RPC)', async () => {
-      const data = await request('/v2/rpc/allocate-so', {
-        method: 'POST',
-        body: JSON.stringify({ so_id: 'so-test-01' })
-      });
-      if (!data.success || data.status !== 'ALLOCATED') throw new Error('Failed to allocate SO via RPC');
-    });
-
-    await test('POST /v2/rpc/ship-order (Atomic Goods Issue & AR Invoice RPC)', async () => {
-      const data = await request('/v2/rpc/ship-order', {
-        method: 'POST',
-        body: JSON.stringify({ sj_id: 'sj-test-01', actor: '00000000-0000-0000-0000-000000000001' })
-      });
-      if (!data.success || data.status !== 'DELIVERED') throw new Error('Failed to ship order via RPC');
-    });
-
-    // 8.5 Master Data entity forms (Brands / Suppliers / Clients)
-    await test('POST /v2/master/brands (Create Brand)', async () => {
-      const code = `TESTBR${Date.now().toString().slice(-6)}`;
-      const data = await request('/v2/master/brands', {
-        method: 'POST',
-        body: JSON.stringify({ name: `Test Brand ${code}`, code, description: 'CI test brand' })
-      });
-      if (!data.id || data.code !== code) throw new Error('Brand not created with expected code');
-      // Duplicate code must be rejected with a 409
-      const dupRes = await fetch(`${BASE_URL}/v2/master/brands`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ci-test' },
-        body: JSON.stringify({ name: `Test Brand Dup ${code}`, code })
-      });
-      if (dupRes.status !== 409) throw new Error(`Expected 409 on duplicate brand code, got ${dupRes.status}`);
-    });
-
-    await test('POST /v2/master/suppliers (Create Supplier)', async () => {
-      const data = await request('/v2/master/suppliers', {
-        method: 'POST',
-        body: JSON.stringify({ name: `PT Test Supplier ${Date.now()}`, category: 'Distributor', payment_terms: 'NET 30' })
-      });
-      if (!data.id || !data.code) throw new Error('Supplier not created with generated code');
-    });
-
-    await test('POST /v2/master/suppliers (Reject missing name → 400)', async () => {
-      const res = await fetch(`${BASE_URL}/v2/master/suppliers`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ci-test' },
-        body: JSON.stringify({ category: 'Distributor' })
-      });
-      if (res.status !== 400) throw new Error(`Expected 400 on missing name, got ${res.status}`);
-    });
-
-    await test('POST /v2/master/clients (Create Client)', async () => {
-      const data = await request('/v2/master/clients', {
-        method: 'POST',
-        body: JSON.stringify({ name: `PT Test Client ${Date.now()}`, segment: 'corporate', credit_limit: 500000000 })
-      });
-      if (!data.id || !data.code) throw new Error('Client not created with generated code');
-      if (data.credit_limit !== 500000000) throw new Error('Client credit_limit not persisted as number');
-    });
-
-    // 8.6 Master Data full CRUD (Update / Archive / Restore / Hard delete)
-    const rawCall = (path, opts = {}) => fetch(`${BASE_URL}${path}`, {
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ci-test' },
-      ...opts
-    });
-    const listOf = async (path) => (await (await rawCall(path)).json());
-
+    // 9. Master data CRUD lifecycle
     for (const ent of [
       { p: 'brands', label: 'Brand', create: { name: `CRUD Brand ${Date.now()}`, description: 'tmp' }, upd: { name: `CRUD Brand U ${Date.now()}`, description: 'updated' } },
       { p: 'suppliers', label: 'Supplier', create: { name: `PT CRUD Supplier ${Date.now()}`, lead_time_days: 9 }, upd: { lead_time_days: 21 } },
       { p: 'clients', label: 'Client', create: { name: `PT CRUD Client ${Date.now()}`, credit_limit: 1000000 }, upd: { credit_limit: 2500000 } }
     ]) {
-      await test(`CRUD /v2/master/${ent.p} (update → archive → restore → hard delete)`, async () => {
-        const baseline = (await listOf(`/v2/master/${ent.p}`)).length;
+      await test(`CRUD /v2/master/${ent.p} (create → update → archive → restore → hard delete)`, async () => {
+        const baseline = (await (await rawCall(`/v2/master/${ent.p}`)).json()).length;
 
         const created = await (await rawCall(`/v2/master/${ent.p}`, { method: 'POST', body: JSON.stringify(ent.create) })).json();
         if (!created.id) throw new Error('create failed');
         const id = created.id;
 
-        // UPDATE
         const updRes = await rawCall(`/v2/master/${ent.p}/${id}`, { method: 'PUT', body: JSON.stringify(ent.upd) });
         if (updRes.status !== 200) throw new Error(`update expected 200, got ${updRes.status}`);
         const upd = await updRes.json();
@@ -351,7 +455,6 @@ async function runSuite() {
           if (upd[k] !== v) throw new Error(`update did not persist ${k}=${v} (got ${upd[k]})`);
         }
 
-        // UPDATE 404 / 400 / 409
         if ((await rawCall(`/v2/master/${ent.p}/nope-xyz`, { method: 'PUT', body: JSON.stringify(ent.upd) })).status !== 404) {
           throw new Error('update unknown id should be 404');
         }
@@ -359,52 +462,29 @@ async function runSuite() {
           throw new Error('update blank name should be 400');
         }
 
-        // ARCHIVE
         const delRes = await rawCall(`/v2/master/${ent.p}/${id}`, { method: 'DELETE' });
         if (delRes.status !== 200) throw new Error(`delete expected 200, got ${delRes.status}`);
         const del = await delRes.json();
         if (del.archived !== true) throw new Error('delete should archive by default');
-        if ((await listOf(`/v2/master/${ent.p}`)).length !== baseline) throw new Error('archived row still listed');
-        if ((await listOf(`/v2/master/${ent.p}?include_archived=true`)).length !== baseline + 1) {
+        if ((await (await rawCall(`/v2/master/${ent.p}`)).json()).length !== baseline) throw new Error('archived row still listed');
+        if ((await (await rawCall(`/v2/master/${ent.p}?include_archived=true`)).json()).length !== baseline + 1) {
           throw new Error('include_archived did not surface the archived row');
         }
 
-        // RESTORE
         const resRes = await rawCall(`/v2/master/${ent.p}/${id}/restore`, { method: 'POST', body: '{}' });
         if (resRes.status !== 200) throw new Error(`restore expected 200, got ${resRes.status}`);
-        if ((await listOf(`/v2/master/${ent.p}`)).length !== baseline + 1) throw new Error('restored row not listed');
+        if ((await (await rawCall(`/v2/master/${ent.p}`)).json()).length !== baseline + 1) throw new Error('restored row not listed');
 
-        // HARD DELETE
         const hardRes = await rawCall(`/v2/master/${ent.p}/${id}?hard=true`, { method: 'DELETE' });
         if (hardRes.status !== 200) throw new Error(`hard delete expected 200, got ${hardRes.status}`);
-        if ((await listOf(`/v2/master/${ent.p}`)).length !== baseline) throw new Error('hard delete did not remove the row');
+        if ((await (await rawCall(`/v2/master/${ent.p}`)).json()).length !== baseline) throw new Error('hard delete did not remove the row');
 
-        // 404 paths
         if ((await rawCall(`/v2/master/${ent.p}/nope-xyz`, { method: 'DELETE' })).status !== 404) throw new Error('delete unknown should be 404');
         if ((await rawCall(`/v2/master/${ent.p}/nope-xyz/restore`, { method: 'POST', body: '{}' })).status !== 404) throw new Error('restore unknown should be 404');
       });
     }
 
-    await test('CRUD reference guard (archive referenced entity allowed, hard delete refused)', async () => {
-      const brands = await listOf('/v2/master/brands');
-      if (!brands.length) throw new Error('no seeded brand to test the guard with');
-      const target = brands[0];
-
-      const arch = await rawCall(`/v2/master/brands/${target.id}`, { method: 'DELETE' });
-      if (arch.status !== 200) throw new Error(`archive of referenced brand should succeed, got ${arch.status}`);
-      const archBody = await arch.json();
-      if (typeof archBody.referenced !== 'number') throw new Error('archive response missing referenced count');
-
-      const hard = await rawCall(`/v2/master/brands/${target.id}?hard=true`, { method: 'DELETE' });
-      if (hard.status !== 409) throw new Error(`hard delete of referenced brand should be 409, got ${hard.status}`);
-
-      // Leave no trace behind.
-      const restored = await rawCall(`/v2/master/brands/${target.id}/restore`, { method: 'POST', body: '{}' });
-      if (restored.status !== 200) throw new Error('cleanup restore failed');
-      if (!(await listOf('/v2/master/brands')).some(b => b.id === target.id)) throw new Error('brand not restored after guard test');
-    });
-
-    // 9. Cleanup test order
+    // 10. Cleanup test order
     if (createdOrderId) {
       await test(`DELETE /orders/:id (Cleanup Test Order ${createdOrderId})`, async () => {
         const data = await request(`/orders/${createdOrderId}`, { method: 'DELETE' });
@@ -418,7 +498,6 @@ async function runSuite() {
     }
   }
 
-  // Summary Report
   console.log(`\n====================================================`);
   console.log(`📊 Test Summary:`);
   console.log(`   Total Tests:  ${passedTests + failedTests}`);

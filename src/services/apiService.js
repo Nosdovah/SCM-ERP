@@ -232,5 +232,31 @@ export const apiService = {
   // Replaces the legacy client-side Supabase realtime channel on `order_history`.
   notifications: {
     list: () => fetchJson('/v2/notifications')
+  },
+
+  // Runtime health — used by the shell banner to tell the operator when the
+  // store is in-memory (writes lost on cold start, QA Round 4 CRITICAL-2).
+  system: {
+    health: async () => {
+      const res = await fetch(`${BASE_URL}/health`, { headers: { Accept: 'application/json' } });
+      return res.json();
+    }
+  },
+
+  // Auth + tenant directory. These replace direct Supabase SDK calls in the UI
+  // (QA Round 4 HIGH-3: Settings crashed the whole app because the SDK client is
+  // null whenever VITE_SUPABASE_* is unset).
+  auth: {
+    demo: (payload = {}) => fetchJsonStrict('/auth/demo', { method: 'POST', body: JSON.stringify(payload) }),
+    login: (email, password) => fetchJsonStrict('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+    me: () => fetchJson('/auth/me'),
+    updateProfile: (data) => fetchJsonStrict('/auth/profile', { method: 'PUT', body: JSON.stringify(data) })
+  },
+
+  company: {
+    list: () => fetchJson('/companies'),
+    users: () => fetchJson('/company-users'),
+    addUser: (data) => fetchJsonStrict('/company-users', { method: 'POST', body: JSON.stringify(data) }),
+    removeUser: (id) => fetchJsonStrict(`/company-users/${encodeURIComponent(id)}`, { method: 'DELETE' })
   }
 };

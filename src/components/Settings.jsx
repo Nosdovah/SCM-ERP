@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
-import { supabase } from '../supabaseClient';
 import { Shield, Trash2, UserPlus } from 'lucide-react';
 import { ERP_ROLES } from '../data/v2Data';
+import { apiService } from '../services/apiService';
 
 export default function Settings({ session, language }) {
   const [activeTab, setActiveTab] = useState('profile'); // 'profile' | 'team'
@@ -25,14 +25,14 @@ export default function Settings({ session, language }) {
   useEffect(() => {
     let ignore = false;
     if (activeTab === 'team' && userCompany) {
-      supabase.from('company_users').select('*').eq('company_name', userCompany).order('created_at', { ascending: false }).then(({ data }) => {
-        if (!ignore && data) setTeamMembers(data);
-      });
+      apiService.company.users()
+        .then((data) => { if (!ignore && Array.isArray(data)) setTeamMembers(data); })
+        .catch((err) => { console.warn('[settings] team load failed:', err?.message); });
     }
     if (activeTab === 'profile') {
-      supabase.from('companies').select('name').then(({ data }) => {
-        if (!ignore && data) setCompaniesList(data);
-      });
+      apiService.company.list()
+        .then((data) => { if (!ignore && Array.isArray(data)) setCompaniesList(data); })
+        .catch((err) => { console.warn('[settings] company list failed:', err?.message); });
     }
     return () => {
       ignore = true;
@@ -45,56 +45,60 @@ export default function Settings({ session, language }) {
       alert(language === 'id' ? "Hanya Admin yang dapat mengundang anggota tim." : "Only Admins can invite team members.");
       return;
     }
-    const { data, error } = await supabase.from('company_users').insert([{
-      company_name: userCompany,
-      user_email: inviteEmail,
-      role: inviteRole
-    }]).select();
-    
-    if (error) {
-      alert((language === 'id' ? "Gagal menambahkan pengguna: " : "Failed to add user: ") + error.message);
-    } else if (data) {
-      setTeamMembers([data[0], ...teamMembers]);
+    try {
+      const data = await apiService.company.addUser({ user_email: inviteEmail, role: inviteRole });
+      const created = Array.isArray(data) ? data[0] : data;
+      if (created) setTeamMembers([created, ...teamMembers]);
       setInviteEmail('');
+    } catch (err) {
+      alert((language === 'id' ? "Gagal menambahkan pengguna: " : "Failed to add user: ") + (err?.message || 'unknown error'));
     }
   };
 
   const handleRemoveMember = async (id) => {
     if (userRole !== 'Admin') return;
     if (!window.confirm(language === 'id' ? "Hapus pengguna ini dari direktori perusahaan?" : "Remove this user from the company directory?")) return;
-    
-    const { error } = await supabase.from('company_users').delete().eq('id', id);
-    if (!error) {
+
+    try {
+      await apiService.company.removeUser(id);
       setTeamMembers(teamMembers.filter(t => t.id !== id));
+    } catch (err) {
+      alert((language === 'id' ? "Gagal menghapus pengguna: " : "Failed to remove user: ") + (err?.message || 'unknown error'));
     }
   };
 
   const handleUpdateProfile = async (e) => {
     e.preventDefault();
     setUpdateMsg(null);
-    const updates = {};
-    if (newEmail) updates.email = newEmail;
-    if (newPassword) updates.password = newPassword;
-    if (newCompany || newRole) {
-      if (!updates.data) updates.data = {};
-      if (newCompany) updates.data.company_name = newCompany.trim().toUpperCase();
-      if (newRole) updates.data.role = newRole;
-      
-      // Upsert the company into the companies table
-      if (newCompany) await supabase.from('companies').upsert([{ name: updates.data.company_name }], { onConflict: 'name' });
-    }
-    
-    if (Object.keys(updates).length === 0) return;
-    
-    const { error } = await supabase.auth.updateUser(updates);
-    if (error) {
-      setUpdateMsg({ type: 'error', text: error.message });
-    } else {
+    const payload = {};
+    if (newEmail) payload.email = newEmail;
+    if (newPassword) payload.password = newPassword;
+    if (newCompany) payload.company_name = newCompany.trim().toUpperCase();
+    if (newRole) payload.role = newRole;
+
+    if (Object.keys(payload).length === 0) return;
+
+    try {
+      const result = await apiService.auth.updateProfile(payload);
+      // The server re-signs the session so the new tenant/role takes effect
+      // without a logout (previously only Supabase knew about the change).
+      if (result?.session?.token) {
+        localStorage.setItem('moai_auth_token', result.session.token);
+        const stored = JSON.parse(localStorage.getItem('moai_auth_session') || '{}');
+        localStorage.setItem('moai_auth_session', JSON.stringify({
+          ...stored,
+          user: result.user || stored.user,
+          token: result.session.token,
+          access_token: result.session.token
+        }));
+      }
       setUpdateMsg({ type: 'success', text: language === 'id' ? 'Profil berhasil diperbarui! Muat ulang halaman untuk melihat lingkungan ERP Anda yang diperbarui.' : 'Profile updated successfully! Refresh the page to see your updated ERP environment.' });
       setNewEmail('');
       setNewPassword('');
       setNewCompany('');
       setNewRole('');
+    } catch (err) {
+      setUpdateMsg({ type: 'error', text: err?.message || 'Update failed' });
     }
   };
 
