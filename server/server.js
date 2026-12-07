@@ -8,7 +8,7 @@ import path from 'path';
 import { calculateTotalValuation } from '../src/data/v2Data.js';
 import { bindSupabase, collection, ensureReady, persistAll, registerSeed, status as storeStatus } from './store.js';
 import { defaultSeed, DEMO_COMPANY_NAME } from './seedData.js';
-import { getPool, createCompat, changes } from './db.js';
+import { getPool, createCompat, changes, ensureLocalSchema } from './db.js';
 
 // Auto-load .env file if it exists at project root
 const envPath = path.resolve(process.cwd(), '.env');
@@ -107,6 +107,13 @@ if (realSupabase) {
 // Bind the durable v2 collection store (QA-01 fix) and register master-data seeds (QA-03 fix).
 // store.js prefers the local Postgres pool (db.js) and falls back to Supabase.
 bindSupabase(realSupabase);
+
+// With a bare DATABASE_URL (fresh Neon/Postgres) the legacy tables do not exist
+// yet, so /api/items|orders|suppliers would answer 500 "relation does not exist".
+// Bootstrap them from the embedded DDL before serving traffic.
+if (localCompat) {
+  ensureLocalSchema().catch((err) => console.warn('[REST API] schema bootstrap skipped:', err?.message || err));
+}
 registerSeed(defaultSeed);
 
 // Local in-memory fallback stores (used when offline or when Supabase keys are not set)
@@ -404,7 +411,10 @@ app.put('/api/auth/profile', authenticate, async (req, res) => {
 
 // GET /api/companies
 app.get('/api/companies', async (req, res) => {
-  if (supabase) {
+  // Tenant directory comes from the v2 store in every local/Postgres deployment
+  // (the legacy `companies` table stays empty there, which made the list look
+  // broken the moment DATABASE_URL was set). Supabase-hosted keeps its table.
+  if (realSupabase) {
     const { data, error } = await supabase.from('companies').select('*').order('name');
     if (error) return res.status(500).json({ error: error.message });
     return res.json(data);
@@ -425,12 +435,15 @@ app.get('/api/companies/check', async (req, res) => {
   const { name } = req.query;
   if (!name) return res.status(400).json({ error: 'Company name is required' });
 
-  if (supabase) {
+  if (realSupabase) {
     const { data, error } = await supabase.from('companies').select('id, name').ilike('name', name).maybeSingle();
     if (error) return res.status(500).json({ error: error.message });
     return res.json({ exists: !!data, company: data });
   }
-  res.json({ exists: true, company: { name } });
+  // Local mode: check the v2 tenant list instead of always answering "exists".
+  const wanted = String(name).trim().toUpperCase();
+  const hit = v2Companies.find((c) => String(c.name).trim().toUpperCase() === wanted);
+  res.json({ exists: !!hit, company: hit || null });
 });
 
 // POST /api/companies
@@ -439,12 +452,18 @@ app.post('/api/companies', async (req, res) => {
   if (!name) return res.status(400).json({ error: 'Company name is required' });
   const compUpper = name.trim().toUpperCase();
 
-  if (supabase) {
+  if (realSupabase) {
     const { data, error } = await supabase.from('companies').upsert([{ name: compUpper }], { onConflict: 'name' }).select();
     if (error) return res.status(500).json({ error: error.message });
     return res.status(201).json(data?.[0] || { name: compUpper });
   }
-  res.status(201).json({ id: `comp-${Date.now()}`, name: compUpper });
+  // Local mode: persist the tenant in the v2 store so signup datalists see it.
+  const existing = v2Companies.find((c) => String(c.name).trim().toUpperCase() === compUpper);
+  if (existing) return res.status(200).json(existing);
+  const created = { id: `comp-${Date.now()}`, name: compUpper, created_at: new Date().toISOString() };
+  v2Companies.push(created);
+  try { await persistAll(); } catch (err) { console.error('[companies] persist failed:', err?.message || err); }
+  res.status(201).json(created);
 });
 
 // -------------------------------------------------------------
@@ -473,7 +492,7 @@ function tenantFor(req) {
 app.get('/api/company-users', async (req, res) => {
   const company = tenantFor(req);
   if (!company) return res.status(400).json({ error: 'company_name is required' });
-  if (supabase) {
+  if (realSupabase) {
     const { data, error } = await supabase.from('company_users').select('*')
       .eq('company_name', company).order('created_at', { ascending: false });
     if (error) return res.status(500).json({ error: error.message });
@@ -493,9 +512,14 @@ app.post('/api/company-users', async (req, res) => {
     return res.status(403).json({ error: 'Only Admins can manage team members' });
   }
 
-  if (supabase) {
+  if (realSupabase) {
     const { data, error } = await supabase.from('company_users').insert([{ company_name: company, user_email, role }]).select();
-    if (error) return res.status(500).json({ error: error.message });
+    if (error) {
+      if (/duplicate key|unique constraint/i.test(error.message || '')) {
+        return res.status(409).json({ error: 'User already in directory' });
+      }
+      return res.status(500).json({ error: error.message });
+    }
     return res.status(201).json(data);
   }
 
@@ -513,7 +537,7 @@ app.post('/api/company-users', async (req, res) => {
 // DELETE /api/company-users/:id
 app.delete('/api/company-users/:id', async (req, res) => {
   const { id } = req.params;
-  if (supabase) {
+  if (realSupabase) {
     const { error } = await supabase.from('company_users').delete().eq('id', id);
     if (error) return res.status(500).json({ error: error.message });
     return res.json({ success: true, message: 'User deleted' });
@@ -1286,10 +1310,13 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
   }
 
-  // Hosted Supabase session JWT (only when Supabase is configured).
-  if (supabase) {
+  // Hosted Supabase session JWT — only when a REAL Supabase project is
+  // configured. `supabase` falls back to the local compat object, whose auth
+  // stub accepts any string, so using it here let a garbage token reach every
+  // /api/v2 route as soon as DATABASE_URL was set (QA Round 4 regression).
+  if (realSupabase) {
     try {
-      const { data, error } = await supabase.auth.getUser(token);
+      const { data, error } = await realSupabase.auth.getUser(token);
       if (error || !data || !data.user) {
         return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
       }

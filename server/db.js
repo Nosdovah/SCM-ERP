@@ -15,6 +15,7 @@
 //   3. `changes`       — an in-process EventEmitter for realtime fan-out (SSE).
 // =============================================================================
 import pg from 'pg';
+import { LOCAL_SCHEMA_SQL } from './schema.js';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
@@ -79,6 +80,34 @@ export async function ping() {
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+// Bootstrap a completely empty database (Neon, RDS, local) on first boot:
+// `v2_store` is created by store.js, but the legacy /api handlers talk to real
+// tables (`items`, `orders`, `suppliers`, ...). Without them a fresh
+// DATABASE_URL turns working endpoints into HTTP 500 "relation does not exist",
+// so the deployment looks broken exactly when persistence is finally enabled.
+// The DDL is embedded (server/schema.js) because serverless bundles do not ship
+// loose .sql files.
+let schemaState = { applied: false, reason: null };
+
+export async function ensureLocalSchema() {
+  if (!pool) return { applied: false, reason: 'no pool' };
+  if (schemaState.applied) return schemaState;
+  try {
+    const { rows } = await pool.query("select to_regclass('public.orders') as t");
+    if (rows[0] && rows[0].t) {
+      schemaState = { applied: false, reason: 'already present' };
+      return schemaState;
+    }
+    await pool.query(LOCAL_SCHEMA_SQL);
+    schemaState = { applied: true, reason: 'created' };
+    console.log('[db] applied local schema (fresh database bootstrapped)');
+  } catch (err) {
+    schemaState = { applied: false, reason: err?.message || String(err) };
+    console.warn('[db] schema bootstrap failed:', schemaState.reason);
+  }
+  return schemaState;
 }
 
 // ---- ident quoting ----------------------------------------------------------
@@ -292,7 +321,13 @@ export function createCompat() {
         return { data: { session: null, user: { email, user_metadata: options.data || {} } }, error: null };
       },
       async signOut() { return { error: null }; },
-      async getUser() { return { data: { user: { id: 'local-dev', email: 'local@dev' } }, error: null }; },
+      // Fail closed: this stub used to answer every token with a fake
+      // "local-dev" user, which turned any Bearer string into a valid session
+      // whenever DATABASE_URL was set. Real sessions are HMAC `moai_sess_`
+      // tokens verified in server.js before this layer is consulted.
+      async getUser() {
+        return { data: { user: null }, error: { message: 'no verifiable session in local auth mode' } };
+      },
       async updateUser(updates) { return { data: { user: updates }, error: null }; },
       async resetPasswordForEmail() { return { error: null }; },
       async getSession() { return { data: { session: null }, error: null }; },
