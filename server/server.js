@@ -3154,8 +3154,11 @@ app.post('/api/v2/rpc/ship-order', async (req, res) => {
 // NOTE: the authoritative health probe lives at the top of this file (it also
 // reports persistence mode). A duplicate handler here previously shadowed it.
 
-// Start local dev server if run directly (and not on Vercel Serverless)
-if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
+// Start the HTTP listener whenever this file is run as a process (not on
+// Vercel Serverless). The old guard also required NODE_ENV !== 'production',
+// which made a properly configured self-hosted deployment (NODE_ENV=production)
+// start, connect to Postgres, and then exit 0 without ever binding the port.
+if (!process.env.VERCEL) {
   const PORT = process.env.PORT || 5000;
   app.listen(PORT, () => {
     console.log(`====================================================`);
