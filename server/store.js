@@ -19,7 +19,7 @@
 // (server/db.js) which the SSE endpoint fans out to connected clients.
 // =============================================================================
 
-import { getPool, emitChange } from './db.js';
+import { getPool, emitChange, ensureLocalSchema } from './db.js';
 
 const COLLECTION_TABLE = 'v2_store';
 const HYDRATE_TTL_MS = 5000;
@@ -81,6 +81,31 @@ function handleError(error, context) {
   console.warn(`[v2-store] ${context}:`, error?.message || error);
 }
 
+// The v2 store used to assume the `v2_store` table already existed: pointing
+// DATABASE_URL at a fresh (empty) database made every hydrate fail with
+// "relation v2_store does not exist", which permanently disabled Postgres and
+// silently dropped the deployment back to memory. Bootstrap the table instead,
+// so a bare Postgres URL is all a deployment needs.
+let tableReady = false;
+
+async function ensureTable(pool) {
+  if (tableReady || !pool) return tableReady;
+  try {
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS ${COLLECTION_TABLE} (
+         collection text PRIMARY KEY,
+         data jsonb NOT NULL,
+         updated_at timestamptz NOT NULL DEFAULT now()
+       )`
+    );
+    tableReady = true;
+    return true;
+  } catch (err) {
+    handleError(err, 'pg ensure table');
+    return false;
+  }
+}
+
 function isPgConnectionError(err) {
   const m = String((err && (err.message || err.code)) || '');
   return /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|getaddrinfo|connection refused|connect |terminating connection|Connection terminated/i.test(m);
@@ -98,6 +123,10 @@ export async function ensureReady() {
     // 1) Hydrate from PostgreSQL (primary)
     if (pool && pgAvailable) {
       try {
+        // Bootstrap legacy tables too, so the first /api request on a fresh
+        // database does not 500 while the schema is still missing.
+        await ensureLocalSchema();
+        await ensureTable(pool);
         const { rows } = await pool.query(
           `SELECT collection, data, updated_at FROM ${COLLECTION_TABLE}`
         );
@@ -110,9 +139,9 @@ export async function ensureReady() {
         }
       } catch (err) {
         handleError(err, 'pg hydrate');
-        if (isPgConnectionError(err) || /does not exist|no such table|relation .*v2_store/i.test(err?.message || '')) {
-          pgAvailable = false;
-        }
+        // A missing table is recoverable (ensureTable creates it); only a real
+        // connection failure disables Postgres for this instance.
+        if (isPgConnectionError(err)) pgAvailable = false;
       }
     }
 
@@ -186,6 +215,7 @@ export async function persistAll() {
 
   // --- PostgreSQL primary path -------------------------------------------------
   if (pool && pgAvailable) {
+    await ensureTable(pool);
     for (const { name, value } of changed) {
       try {
         await pool.query(
@@ -201,6 +231,7 @@ export async function persistAll() {
       } catch (err) {
         handleError(err, `pg persist:${name}`);
         if (isPgConnectionError(err)) pgAvailable = false;
+        else if (/does not exist/i.test(err?.message || '')) tableReady = false;
       }
     }
     if (written) lastHydrateAt = Date.now();
