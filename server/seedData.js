@@ -115,13 +115,13 @@ const BOM = {
   labor_cost: 250000,
   overhead_cost: 100000,
   components: [
-    { component_sku: 'SP-CPU-7800X3D', component_name: 'AMD Ryzen 7 7800X3D Processor Box', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-MB-B650PLUS', component_name: 'ASUS TUF GAMING B650-PLUS WIFI Motherboard', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-RAM-DDR5-32G', component_name: 'Kingston FURY Beast DDR5 32GB (2x16GB) 6000MT/s', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-SSD-990P-1T', component_name: 'Samsung 990 PRO NVMe M.2 SSD 1TB PCIe 4.0', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-GPU-RTX4070', component_name: 'Gigabyte GeForce RTX 4070 WINDFORCE OC 12G', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-PSU-RM750E', component_name: 'Corsair RM750e 750W 80+ Gold Fully Modular', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-CASE-CC560', component_name: 'DeepCool CC560 V2 Mid-Tower ATX Case Black', qty: 1, scrap_pct: 0 }
+    { component_sku: 'SP-CPU-7800X3D', component_name: 'AMD Ryzen 7 7800X3D Processor Box', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-MB-B650PLUS', component_name: 'ASUS TUF GAMING B650-PLUS WIFI Motherboard', qty: 1, scrap_pct: 1 },
+    { component_sku: 'SP-RAM-DDR5-32G', component_name: 'Kingston FURY Beast DDR5 32GB (2x16GB) 6000MT/s', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-SSD-990P-1T', component_name: 'Samsung 990 PRO NVMe M.2 SSD 1TB PCIe 4.0', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-GPU-RTX4070', component_name: 'Gigabyte GeForce RTX 4070 WINDFORCE OC 12G', qty: 1, scrap_pct: 1 },
+    { component_sku: 'SP-PSU-RM750E', component_name: 'Corsair RM750e 750W 80+ Gold Fully Modular', qty: 1, scrap_pct: 1 },
+    { component_sku: 'SP-CASE-CC560', component_name: 'DeepCool CC560 V2 Mid-Tower ATX Case Black', qty: 1, scrap_pct: 2 }
   ]
 };
 
@@ -134,12 +134,12 @@ const BOM_OFFICE = {
   labor_cost: 150000,
   overhead_cost: 100000,
   components: [
-    { component_sku: 'SP-CPU-I513400', component_name: 'Intel Core i5-13400 Desktop Processor', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-MB-B760MA', component_name: 'MSI PRO B760M-A WIFI DDR5 Motherboard', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-RAM-DDR5-16G', component_name: 'Kingston FURY Beast DDR5 16GB (1x16GB) 5600MT/s', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-SSD-KC3-512', component_name: 'Kingston KC3000 NVMe M.2 SSD 512GB PCIe 4.0', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-PSU-RM750E', component_name: 'Corsair RM750e 750W 80+ Gold Fully Modular', qty: 1, scrap_pct: 0 },
-    { component_sku: 'SP-CASE-CC560', component_name: 'DeepCool CC560 V2 Mid-Tower ATX Case Black', qty: 1, scrap_pct: 0 }
+    { component_sku: 'SP-CPU-I513400', component_name: 'Intel Core i5-13400 Desktop Processor', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-MB-B760MA', component_name: 'MSI PRO B760M-A WIFI DDR5 Motherboard', qty: 1, scrap_pct: 1 },
+    { component_sku: 'SP-RAM-DDR5-16G', component_name: 'Kingston FURY Beast DDR5 16GB (1x16GB) 5600MT/s', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-SSD-KC3-512', component_name: 'Kingston KC3000 NVMe M.2 SSD 512GB PCIe 4.0', qty: 1, scrap_pct: 0.5 },
+    { component_sku: 'SP-PSU-RM750E', component_name: 'Corsair RM750e 750W 80+ Gold Fully Modular', qty: 1, scrap_pct: 1 },
+    { component_sku: 'SP-CASE-CC560', component_name: 'DeepCool CC560 V2 Mid-Tower ATX Case Black', qty: 1, scrap_pct: 2 }
   ]
 };
 

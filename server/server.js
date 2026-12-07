@@ -1168,6 +1168,7 @@ app.get('/api/sync/all', async (req, res) => {
 // --- Durable v2 collections (QA-01 fix) ------------------------------------
 // Stable references hydrated from / persisted to Supabase `v2_store`.
 const v2Products = collection('products');
+const v2ProductOperational = collection('product_operational');
 const v2Warehouses = collection('warehouses');
 const v2Zones = collection('zones');
 const v2Bins = collection('bins');
@@ -1411,7 +1412,21 @@ app.get('/api/v2/master/products', async (req, res) => {
       console.debug('Error querying Supabase items:', err);
     }
   }
-  let results = scopeCompany([...v2Products], req);
+  // Reorder thresholds live in the operational profile (product_operational),
+  // not on the product row. Merge them so the KPI dashboard reads real
+  // reorder_point values instead of falling back to a hardcoded 5 (QA K-07).
+  const opBySku = new Map(v2ProductOperational.map(o => [o.sku, o]));
+  let results = scopeCompany([...v2Products], req).map(p => {
+    const op = opBySku.get(p.sku);
+    if (!op) return p;
+    return {
+      ...p,
+      reorder_point: p.reorder_point ?? op.reorder_point,
+      reorder_qty: p.reorder_qty ?? op.reorder_qty,
+      min_stock: p.min_stock ?? op.min_stock,
+      max_stock: p.max_stock ?? op.max_stock
+    };
+  });
   if (category) results = results.filter(p => p.category === category);
   if (item_type) results = results.filter(p => p.item_type === item_type);
   if (search) {
@@ -1795,6 +1810,12 @@ registerMasterEntityCrud({
 
 app.get('/api/v2/master/clients', listMasterEntities(v2Clients));
 app.get('/api/v2/master/operational', (req, res) => {
+  // Serve the seeded operational profile. This used to return the same
+  // min 5 / max 50 / reorder 10 constants for every SKU, so reorder reports were
+  // identical for a CPU and a chassis.
+  if (v2ProductOperational.length) {
+    return res.json(scopeCompany(v2ProductOperational, req));
+  }
   const opData = scopeCompany(v2Products, req).map(p => ({
     product_id: p.id,
     sku: p.sku,

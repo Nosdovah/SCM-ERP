@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Activity, AlertTriangle, Package, RefreshCw, Radio, Coins, Boxes, Truck, Database } from 'lucide-react';
+import { Activity, AlertTriangle, Package, RefreshCw, Radio, Coins, Boxes, Truck, Database, ShieldAlert } from 'lucide-react';
 import { apiService } from '../services/apiService';
-import { isLiveConnected } from '../services/live';
+import { isLiveConnected, lastLiveEventAt } from '../services/live';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 
 const formatIDR = (val) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val || 0);
@@ -38,6 +38,11 @@ const daysAgo = (d) => (d ? (Date.now() - toMs(d)) / 86400000 : 0);
 const DONE_STATES = ['DELIVERED', 'COMPLETED', 'SHIPPED', 'CLOSED', 'INVOICED', 'FULFILLED'];
 const PASS_STATES = ['PASSED', 'PASS', 'ACCEPTED', 'RELEASED'];
 const REJECT_STATES = ['REJECTED', 'REJECT', 'FAILED', 'FAIL', 'QUARANTINE', 'RTV'];
+
+// Master data has no reorder_point yet for every SKU. The fallback is a constant,
+// so the card reports how many SKUs rely on it instead of pretending it is data
+// (QA KPI K-07).
+const DEFAULT_REORDER_POINT = 5;
 
 const stateOf = (row) => String(row.status || row.disposition || row.result || row.decision || '').toUpperCase();
 
@@ -89,6 +94,8 @@ export default function Analytics({ session, language }) {
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(Date.now());
   const [sseConnected, setSseConnected] = useState(false);
+  const [lastEventAt, setLastEventAt] = useState(null);
+  const [now, setNow] = useState(Date.now());
   const [metrics, setMetrics] = useState(null);
 
   const userCompany = session?.user?.user_metadata?.company_name || 'DEFAULT';
@@ -150,9 +157,28 @@ export default function Analytics({ session, language }) {
 
     const stockOf = (p) => num(p.stock ?? p.stock_on_hand ?? p.qty_on_hand);
 
-    // ---------- 1. Inventory valuation ----------
-    const valuationFromProducts = prods.reduce((a, p) => a + num(p.cost_price) * stockOf(p), 0);
-    const inventoryValue = num(ex.total_warehouse_valuation) || num(bal.total_valuation) || valuationFromProducts;
+    // ---------- 0. One snapshot for stock & cost ----------
+    // Balances is the only endpoint that already returns per-SKU valuation, so it
+    // is the canonical snapshot; master data only supplies flags (serial/assembly)
+    // and the fallback stock. Everything derived from value below reads `merged`,
+    // so the cards cannot contradict each other between two endpoints (QA K-01).
+    const balRows = Array.isArray(bal.products) ? bal.products : [];
+    const balBySku = new Map(balRows.map((r) => [r.sku, r]));
+    const merged = prods.map((p) => {
+      const b = balBySku.get(p.sku);
+      return {
+        ...p,
+        stock: b ? num(b.stock_on_hand) : stockOf(p),
+        cost_price: num(p.cost_price) || num(b?.cost_price),
+        valuation: b ? (num(b.valuation) || num(b.cost_price) * num(b.stock_on_hand)) : num(p.cost_price) * stockOf(p),
+      };
+    });
+
+    // ---------- 1. Inventory valuation (single source + drift detection) ----------
+    const valuationBalances = num(bal.total_valuation) || merged.reduce((a, p) => a + num(p.valuation), 0);
+    const valuationFromMaster = merged.reduce((a, p) => a + num(p.cost_price) * num(p.stock), 0);
+    const valuationExec = num(ex.total_warehouse_valuation);
+    const inventoryValue = valuationBalances || valuationFromMaster || valuationExec;
 
     // ---------- 2. Stock aging & idle capital ----------
     const buckets = aging.buckets || {};
@@ -167,6 +193,20 @@ export default function Analytics({ session, language }) {
     const agingTotal = agingData.reduce((a, d) => a + d.value, 0);
     const idleCapital = num(aging.idle_capital) || (bval('91_180_days') + bval('over_180_days'));
     const idleRatio = inventoryValue > 0 ? (idleCapital / inventoryValue) * 100 : 0;
+
+    // Drift check across the four endpoints that report stock value. On a
+    // multi-instance memory store they can disagree per request (QA K-01), so the
+    // dashboard says so instead of showing three numbers as if they were one.
+    const driftSources = [
+      { label: 'inventory/balances', value: valuationBalances },
+      { label: 'managerial/executive-dashboard', value: valuationExec },
+      { label: 'master/products × stock', value: valuationFromMaster },
+      { label: 'inventory/aging', value: agingTotal },
+    ].filter((s) => s.value > 0);
+    const maxV = driftSources.length ? Math.max(...driftSources.map((s) => s.value)) : 0;
+    const minV = driftSources.length ? Math.min(...driftSources.map((s) => s.value)) : 0;
+    const driftPct = maxV > 0 ? ((maxV - minV) / maxV) * 100 : 0;
+    const hasDrift = driftSources.length > 1 && driftPct > 0.5;
 
     // ---------- 3. COGS / HPP & margin (riil, bukan hardcode 15%) ----------
     const cogsFromRows = cogsRows.reduce((a, r) => a + num(r.cogs ?? r.total_cogs ?? r.unit_cost), 0);
@@ -197,18 +237,16 @@ export default function Analytics({ session, language }) {
     const turnoverRatio = inventoryValue > 0 ? (cogsTotal * 52) / inventoryValue : 0;
 
     // ---------- 5. Reorder watch ----------
-    const lowStock = prods.filter((p) => stockOf(p) <= (num(p.reorder_point) || num(p.min_stock) || 5));
-    const reorderValue = lowStock.reduce((a, p) => {
-      const need = num(p.reorder_qty) || Math.max(0, (num(p.reorder_point) || 5) - stockOf(p));
-      return a + need * num(p.cost_price);
-    }, 0);
+    const thresholdOf = (p) => num(p.reorder_point) || num(p.min_stock) || DEFAULT_REORDER_POINT;
+    const defaultThresholdSkus = merged.filter((p) => !(num(p.reorder_point) || num(p.min_stock))).length;
+    const lowStock = merged.filter((p) => p.stock <= thresholdOf(p));
+    const reorderValue = lowStock.reduce((a, p) => a + Math.max(0, thresholdOf(p) - p.stock) * num(p.cost_price), 0);
 
-    // ---------- 6. Serial traceability ----------
-    const serialProducts = prods.filter((p) => p.is_serial || p.track_serial);
+    // ---------- 6. Serial traceability (units, not SKUs) ----------
+    const serialProducts = merged.filter((p) => p.is_serial || p.track_serial);
     const serialSet = new Set(serials.map((s) => s.serial_no || s.serial || s.sn).filter(Boolean));
-    const serialCoverage = serialProducts.length && serialSet.size
-      ? Math.min(100, (serialSet.size / serialProducts.length) * 100)
-      : 0;
+    const serialStockTotal = serialProducts.reduce((a, p) => a + num(p.stock), 0);
+    const serialCoverage = serialStockTotal > 0 ? Math.min(100, (serialSet.size / serialStockTotal) * 100) : null;
 
     // ---------- 7. SCM: vendor spread, supplier performance, QC ----------
     const priceBySku = new Map();
@@ -225,6 +263,8 @@ export default function Analytics({ session, language }) {
       if (prices.length < 2) return;
       vendorSavings += avg(prices) - Math.min(...prices);
     });
+    const vendorSkuCount = priceBySku.size;
+    const competitiveSkus = [...priceBySku.values()].filter((prices) => prices.length >= 2).length;
 
     const leadTimes = sups.map((s) => num(s.lead_time_days)).filter((v) => v > 0);
     const onTimeRates = sups.map((s) => parsePct(s.on_time_rate)).filter((v) => v != null);
@@ -241,17 +281,48 @@ export default function Analytics({ session, language }) {
     const activeCapEx = openPOs.reduce((a, p) => a + num(p.total ?? p.total_amount ?? p.amount), 0);
 
     // ---------- 8. BOM & assembly ----------
-    const assemblyProds = prods.filter((p) => p.is_assembly || p.item_type === 'PREBUILT' || p.type === 'ASSEMBLY');
-    const assemblyCOGS = avg(assemblyProds.map((p) => num(p.cost_price)));
-    let scrapQty = 0;
-    let reqQty = 0;
+    // Real roll-up: components × cost_price × (1 + scrap_pct) + labor + overhead.
+    // The old card averaged cost_price of three products and called it a roll-up
+    // (QA K-03) — it under-reported the flagship build by ~2.6jt/unit.
+    const costBySku = new Map(merged.map((p) => [p.sku, num(p.cost_price)]));
+    const rollups = boms.map((b) => {
+      const comps = b.components || b.items || [];
+      if (!comps.length) return null;
+      const material = comps.reduce((a, c) => {
+        const sku = c.component_sku || c.sku;
+        const unitCost = num(c.cost_price) || costBySku.get(sku) || 0;
+        const qty = num(c.qty ?? c.qty_required);
+        const scrap = num(c.scrap_pct);
+        return a + unitCost * qty * (1 + scrap / 100);
+      }, 0);
+      return {
+        sku: b.target_sku || b.target_product_sku || b.sku || '-',
+        name: b.name || b.target_sku,
+        total: material + num(b.labor_cost) + num(b.overhead_cost),
+        components: comps.length,
+      };
+    }).filter((r) => r && r.total > 0);
+    const assemblyCost = rollups.length ? avg(rollups.map((r) => r.total)) : null;
+    const assemblyMin = rollups.length ? Math.min(...rollups.map((r) => r.total)) : null;
+    const assemblyMax = rollups.length ? Math.max(...rollups.map((r) => r.total)) : null;
+
+    // Scrap is stored per component as scrap_pct — the old code read scrap_qty /
+    // waste_qty, which do not exist, so it always reported 0% (QA K-09).
+    let scrapWeighted = 0;
+    let requiredQty = 0;
+    let scrapComponents = 0;
     boms.forEach((b) => {
       (b.components || b.items || []).forEach((c) => {
-        reqQty += num(c.qty ?? c.qty_required);
-        scrapQty += num(c.scrap_qty ?? c.scrap ?? c.waste_qty);
+        const qty = num(c.qty ?? c.qty_required);
+        const pct = num(c.scrap_pct);
+        requiredQty += qty;
+        scrapWeighted += qty * pct;
+        if (pct > 0) scrapComponents += 1;
       });
     });
-    const scrapPct = reqQty > 0 ? (scrapQty / reqQty) * 100 : null;
+    const scrapPct = requiredQty > 0 ? scrapWeighted / requiredQty : null;
+    const scrapQty = scrapPct != null ? (requiredQty * scrapPct) / 100 : 0;
+    const scrapComponentTotal = boms.reduce((a, b) => a + ((b.components || b.items || []).length), 0);
 
     // ---------- 9. Outbound lead time & service level ----------
     const soById = new Map(sos.map((s) => [s.id, s]));
@@ -286,25 +357,28 @@ export default function Analytics({ session, language }) {
 
     // ---------- 12. Master data accuracy ----------
     const requiredFields = ['sku', 'name', 'uom', 'category', 'cost_price', 'unit_price'];
-    const complete = prods.filter((p) => requiredFields.every((f) => p[f] !== undefined && p[f] !== null && p[f] !== '')).length;
-    const dataAccuracy = prods.length ? (complete / prods.length) * 100 : 0;
-    const missingSerialFlag = prods.filter((p) => !('is_serial' in p)).length;
+    const complete = merged.filter((p) => requiredFields.every((f) => p[f] !== undefined && p[f] !== null && p[f] !== '')).length;
+    const dataAccuracy = merged.length ? (complete / merged.length) * 100 : 0;
+    const missingSerialFlag = merged.filter((p) => !('is_serial' in p)).length;
 
     setMetrics({
       inventoryValue, agingData, agingTotal, idleCapital, idleRatio,
+      driftSources, driftPct, hasDrift,
       cogsTotal, grossRevenue, grossProfit, grossMarginPct, netOperatingProfit,
       avgProductMargin, worstMargins, turnoverRatio, pnlHasRevenue, marginShown,
-      lowStockCount: lowStock.length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name), reorderValue,
-      serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length,
-      vendorSavings, vendorSkus: priceBySku.size,
+      lowStockCount: lowStock.length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name),
+      reorderValue, defaultThresholdSkus, productCount: merged.length,
+      serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length, serialStockTotal,
+      vendorSavings, vendorSkus: vendorSkuCount, competitiveSkus,
       supplierLeadTime, supplierOnTime, supplierCount: sups.length,
       qcInspections: qcs.length, qcPassRate, qcRejectRate,
       openPOs: openPOs.length, activeCapEx,
-      assemblyCount: assemblyProds.length, assemblyCOGS, scrapPct, scrapQty,
+      assemblyCount: rollups.length, assemblyCost, assemblyMin, assemblyMax, assemblySkus: rollups.map((r) => r.sku),
+      scrapPct, scrapQty, scrapComponents, scrapComponentTotal, requiredQty,
       orderToDelivery, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
       productivity, workerCount: workerKeys.size, pickPackTasks,
       dso, dpo, overdueARCount: overdueAR.length, overdueARValue, arCount: ars.length, apCount: aps.length,
-      dataAccuracy, productCount: prods.length, missingSerialFlag,
+      dataAccuracy, missingSerialFlag,
     });
     setLastUpdated(Date.now());
     setLoading(false);
@@ -322,14 +396,16 @@ export default function Analytics({ session, language }) {
     run();
     // Fallback polling keeps the board live even when the SSE stream drops.
     const iv = setInterval(run, 30000);
-    const onLive = () => {
+    const onLive = (e) => {
       setSseConnected(true);
+      setLastEventAt(e?.detail?.at || Date.now());
       fetchAnalyticsData().catch(() => {});
     };
     const onLiveStatus = (e) => {
       setSseConnected(!!e.detail?.connected);
     };
     setSseConnected(isLiveConnected());
+    setLastEventAt(lastLiveEventAt());
     window.addEventListener('moai:live-change', onLive);
     window.addEventListener('moai:live-status', onLiveStatus);
     return () => {
@@ -340,13 +416,175 @@ export default function Analytics({ session, language }) {
     };
   }, [fetchAnalyticsData]);
 
+  // Ticks so "event Ns lalu" stays accurate without re-fetching.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
   if (loading || !metrics) {
     return <div style={{ textAlign: 'center', padding: '4rem', color: 'var(--text-muted)' }}>Menghitung KPI real-time...</div>;
   }
 
   const m = metrics;
-  const kpiCount = 21;
   const slowDeadValue = (m.agingData[1]?.value || 0) + (m.agingData[2]?.value || 0) + (m.agingData[3]?.value || 0) + (m.agingData[4]?.value || 0);
+
+  // Badge only claims "live" when a real collection event arrived recently.
+  const secsSinceEvent = lastEventAt ? Math.max(0, Math.floor((now - lastEventAt) / 1000)) : null;
+  const sseLive = sseConnected && secsSinceEvent != null && secsSinceEvent <= 120;
+  const sseLabel = sseLive
+    ? `SSE live — event ${secsSinceEvent}s lalu`
+    : sseConnected
+      ? 'SSE terhubung — belum ada event (polling 30s)'
+      : 'SSE reconnect — polling 30s';
+
+  const sections = [
+    {
+      key: 'exec',
+      title: 'Executive KPIs',
+      icon: <Activity size={17} color="#4338ca" />,
+      note: 'Nilai gudang, profitabilitas, kecepatan fulfillment',
+      cards: [
+        { title: 'Warehouse Valuation', value: formatIDR(m.inventoryValue), sub: `Σ nilai stok /inventory/balances — ${m.productCount} SKU`, level: 'info' },
+        {
+          title: 'Gross Margin per Produk',
+          value: `${fmtNum(m.marginShown)}%`,
+          sub: m.pnlHasRevenue ? 'Gross profit ÷ revenue (P&L)' : 'Rata-rata margin_pct finance/cogs — P&L belum ada penjualan',
+          level: m.marginShown >= 25 ? 'good' : m.marginShown >= 15 ? 'warn' : 'bad',
+        },
+        { title: 'Gross Profit', value: m.pnlHasRevenue ? formatIDR(m.grossProfit) : '—', sub: m.pnlHasRevenue ? 'managerial/pnl — gross_revenue − cogs' : 'pnl.gross_revenue = 0 (belum ada penjualan periode ini)', level: m.pnlHasRevenue ? 'info' : 'na' },
+        { title: 'Net Operating Profit', value: m.pnlHasRevenue ? formatIDR(m.netOperatingProfit) : '—', sub: m.pnlHasRevenue ? 'managerial/pnl.net_operating_profit' : 'Butuh revenue/opex untuk menghitung NOP', level: m.pnlHasRevenue ? (m.netOperatingProfit >= 0 ? 'good' : 'bad') : 'na' },
+        { title: 'Picking/Packing Productivity', value: m.workerCount ? `${fmtNum(m.productivity)} task/pekerja` : '—', sub: m.workerCount ? `managerial/worker-performance — ${m.workerCount} pekerja` : 'Belum ada data pekerja/pick-pack task', level: m.workerCount ? (m.productivity >= 20 ? 'good' : 'warn') : 'na' },
+      ],
+    },
+    {
+      key: 'inventory',
+      title: 'Inventory / WMS',
+      icon: <Boxes size={17} color="#4338ca" />,
+      note: 'Perputaran modal, dead stock, traceability per unit',
+      cards: [
+        { title: 'Stock Turnover', value: m.cogsTotal > 0 ? `${fmtNum(m.turnoverRatio, 2)}x/th` : '—', sub: m.cogsTotal > 0 ? 'COGS ÷ stok rata-rata (run-rate 52 minggu)' : 'COGS 0 — belum ada pengeluaran barang (GI)', level: m.cogsTotal > 0 ? (m.turnoverRatio >= 8 ? 'good' : m.turnoverRatio >= 4 ? 'warn' : 'bad') : 'na' },
+        { title: 'Idle Capital (>90 hari)', value: formatIDR(m.idleCapital), sub: `inventory/aging.idle_capital — ${fmtNum(m.idleRatio)}% dari nilai gudang`, level: m.idleRatio <= 5 ? 'good' : m.idleRatio <= 10 ? 'warn' : 'bad' },
+        { title: 'Slow / Dead Stock', value: formatIDR(slowDeadValue), sub: `Bucket 31+ hari (total aging ${formatIDR(m.agingTotal)})`, level: m.agingTotal > 0 ? 'warn' : 'na' },
+        {
+          title: 'Serial Traceability',
+          value: m.serialCoverage == null ? '—' : `${fmtNum(m.serialCoverage)}%`,
+          sub: m.serialCoverage == null ? 'Tidak ada stok produk serial' : `${m.serialCount} SN ÷ ${m.serialStockTotal} unit stok (${m.serialProductCount} SKU serial)`,
+          level: m.serialCoverage == null ? 'na' : (m.serialCoverage >= 95 ? 'good' : m.serialCoverage >= 70 ? 'warn' : 'bad'),
+        },
+      ],
+      extra: (
+        <div className="portlet" style={{ padding: '1.1rem', marginBottom: '1.75rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+            <div style={{ fontWeight: '600', fontSize: '0.85rem', color: 'var(--text-main)' }}>Stock Aging (Rp per bucket)</div>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>idle capital: {formatIDR(m.idleCapital)}</div>
+          </div>
+          <div style={{ height: '220px', width: '100%' }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={m.agingData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} />
+                <YAxis tickFormatter={(v) => new Intl.NumberFormat('id-ID', { notation: 'compact' }).format(v)} axisLine={false} tickLine={false} tick={{ fontSize: 10 }} />
+                <Tooltip formatter={(v) => [formatIDR(v), 'Nilai stok']} />
+                <Bar dataKey="value" radius={[4, 4, 0, 0]}>
+                  {m.agingData.map((entry, i) => <Cell key={`aging-${i}`} fill={entry.fill} />)}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'scm',
+      title: 'SCM / QC Gate',
+      icon: <AlertTriangle size={17} color="#4338ca" />,
+      note: 'Pengadaan: reorder, harga vendor, kualitas barang masuk',
+      cards: [
+        { title: 'Low Stock / Reorder', value: m.productCount ? `${m.lowStockCount} SKU` : '—', sub: m.lowStockSkus.length ? `Contoh: ${m.lowStockSkus.join(', ')}` : 'Tidak ada SKU di bawah ambang reorder', level: m.productCount ? (m.lowStockCount === 0 ? 'good' : m.lowStockCount <= 3 ? 'warn' : 'bad') : 'na' },
+        {
+          title: 'Nilai Reorder (est.)',
+          value: formatIDR(m.reorderValue),
+          sub: `Σ (ambang − stok) × cost_price${m.defaultThresholdSkus ? ` · ${m.defaultThresholdSkus}/${m.productCount} SKU pakai ambang default ${DEFAULT_REORDER_POINT}` : ' · ambang dari reorder_point'}`,
+          level: 'info',
+        },
+        {
+          title: 'Vendor Best-Quote Savings',
+          value: m.vendorSkus ? formatIDR(m.vendorSavings) : '—',
+          sub: m.vendorSkus ? `Rp/unit vs rata-rata quote · ${m.competitiveSkus} dari ${m.vendorSkus} SKU punya ≥2 quote` : 'scm/vendor-prices belum punya quote per SKU',
+          level: m.vendorSkus ? 'good' : 'na',
+        },
+        { title: 'Supplier Lead Time', value: m.supplierCount ? `${fmtNum(m.supplierLeadTime)} hari` : '—', sub: `master/suppliers — ${m.supplierCount} supplier`, level: m.supplierCount ? (m.supplierLeadTime <= 7 ? 'good' : m.supplierLeadTime <= 14 ? 'warn' : 'bad') : 'na' },
+        { title: 'Supplier On-Time Rate', value: m.supplierOnTime ? `${fmtNum(m.supplierOnTime)}%` : '—', sub: m.supplierOnTime ? 'Rata-rata on_time_rate supplier' : 'Belum ada on_time_rate terisi', level: m.supplierOnTime ? (m.supplierOnTime >= 95 ? 'good' : m.supplierOnTime >= 85 ? 'warn' : 'bad') : 'na' },
+        { title: 'QC Reject Rate', value: `${fmtNum(m.qcRejectRate)}%`, sub: `${m.qcInspections} inspeksi — pass ${fmtNum(m.qcPassRate)}%`, level: m.qcInspections === 0 ? 'na' : m.qcRejectRate <= 2 ? 'good' : m.qcRejectRate <= 5 ? 'warn' : 'bad' },
+        { title: 'Active PO (CapEx)', value: formatIDR(m.activeCapEx), sub: `${m.openPOs} PO open / in-transit`, level: 'info' },
+      ],
+    },
+    {
+      key: 'bom',
+      title: 'BOM & Assembly',
+      icon: <Package size={17} color="#4338ca" />,
+      note: 'HPP perakitan dari roll-up BOM nyata & pemborosan',
+      cards: [
+        {
+          title: 'Assembly COGS (BOM Rollup)',
+          value: m.assemblyCost == null ? '—' : `${formatIDR(m.assemblyCost)}/unit`,
+          sub: m.assemblyCost == null
+            ? 'Belum ada BOM dengan komponen + labor/overhead'
+            : `Roll-up ${m.assemblyCount} BOM: komponen×cost + labor + overhead (${formatIDR(m.assemblyMin)}–${formatIDR(m.assemblyMax)})`,
+          level: m.assemblyCost == null ? 'na' : 'info',
+        },
+        {
+          title: 'Scrap / First-Pass Yield',
+          value: m.scrapPct == null ? '—' : `${fmtNum(m.scrapPct, 2)}%`,
+          sub: m.scrapPct == null
+            ? 'Belum ada komponen BOM'
+            : m.scrapComponents === 0
+              ? `Σ(qty × scrap_pct) ÷ Σ qty · 0 dari ${m.scrapComponentTotal} komponen punya scrap_pct > 0`
+              : `Σ(qty × scrap_pct) ÷ Σ qty · ${m.scrapComponents}/${m.scrapComponentTotal} komponen ber-scrap`,
+          level: m.scrapPct == null ? 'na' : (m.scrapComponents === 0 ? 'warn' : m.scrapPct <= 2 ? 'good' : m.scrapPct <= 5 ? 'warn' : 'bad'),
+        },
+      ],
+    },
+    {
+      key: 'outbound',
+      title: 'Outbound / Surat Jalan',
+      icon: <Truck size={17} color="#4338ca" />,
+      note: 'Kecepatan kirim & akurasi pesanan',
+      cards: [
+        { title: 'Order-to-Delivery', value: m.soCount || m.dnCount ? `${fmtNum(m.orderToDelivery)} hari` : '—', sub: `${m.soCount} SO → ${m.dnCount} surat jalan`, level: m.soCount || m.dnCount ? (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad') : 'na' },
+        { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? 'SO selesai ÷ total SO' : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
+        { title: 'Perfect Order Rate', value: m.soCount ? `${fmtNum(m.perfectOrderRate)}%` : '—', sub: m.soCount ? 'Composite: fulfillment × QC pass' : 'Butuh SO + inspeksi QC', level: m.soCount ? (m.perfectOrderRate >= 95 ? 'good' : m.perfectOrderRate >= 90 ? 'warn' : 'bad') : 'na' },
+      ],
+    },
+    {
+      key: 'finance',
+      title: 'Finance & COGS',
+      icon: <Coins size={17} color="#4338ca" />,
+      note: 'HPP, margin per produk, likuiditas',
+      cards: [
+        { title: 'COGS / HPP', value: formatIDR(m.cogsTotal), sub: 'Inventory movements (GI × unit_cost) → pnl.cogs', level: 'info' },
+        { title: 'Avg Margin per Produk', value: m.avgProductMargin ? `${fmtNum(m.avgProductMargin)}%` : '—', sub: m.worstMargins.length ? `Terendah: ${m.worstMargins.map((w) => `${w.sku} ${fmtNum(w.margin)}%`).join(', ')}` : 'finance/cogs belum mengembalikan baris margin', level: m.avgProductMargin ? (m.avgProductMargin >= 25 ? 'good' : m.avgProductMargin >= 15 ? 'warn' : 'bad') : 'na' },
+        { title: 'Gross Margin % (P&L)', value: m.pnlHasRevenue ? `${fmtNum(m.grossMarginPct)}%` : '—', sub: m.pnlHasRevenue ? 'Gross profit ÷ gross revenue' : 'P&L belum ada penjualan — lihat margin per produk di atas', level: m.pnlHasRevenue ? (m.grossMarginPct >= 25 ? 'good' : m.grossMarginPct >= 15 ? 'warn' : 'bad') : 'na' },
+        { title: 'DSO (AR)', value: m.arCount ? `${m.dso} hari` : '—', sub: m.arCount ? `${m.arCount} invoice — ${m.overdueARCount} lewat 30 hari (${formatIDR(m.overdueARValue)})` : 'Belum ada AR invoice', level: m.arCount ? (m.dso <= 45 ? 'good' : m.dso <= 60 ? 'warn' : 'bad') : 'na' },
+        { title: 'DPO (AP)', value: m.apCount ? `${m.dpo} hari` : '—', sub: m.apCount ? `${m.apCount} bill — makin panjang makin baik untuk cash` : 'Belum ada AP bill', level: m.apCount ? (m.dpo >= 30 ? 'good' : 'warn') : 'na' },
+      ],
+    },
+    {
+      key: 'master',
+      title: 'Master Data',
+      icon: <Database size={17} color="#4338ca" />,
+      note: 'Kualitas data yang menopang semua KPI di atas',
+      cards: [
+        { title: 'Data Accuracy', value: m.productCount ? `${fmtNum(m.dataAccuracy)}%` : '—', sub: `${m.productCount} produk — sku/name/uom/category/cost/price lengkap`, level: m.productCount ? (m.dataAccuracy >= 95 ? 'good' : m.dataAccuracy >= 80 ? 'warn' : 'bad') : 'na' },
+        { title: 'Serial Flag Coverage', value: m.productCount ? `${fmtNum(((m.productCount - m.missingSerialFlag) / m.productCount) * 100)}%` : '—', sub: `${m.missingSerialFlag} produk tanpa flag is_serial`, level: m.productCount ? (m.missingSerialFlag === 0 ? 'good' : 'warn') : 'na' },
+      ],
+    },
+  ];
+
+  // Count is derived from the rendered structure — never a hardcoded constant
+  // (QA KPI K-02 reported 31 cards while the header claimed 21).
+  const kpiCount = sections.reduce((a, s) => a + s.cards.length, 0);
 
   return (
     <div className="animate-fade-in" style={{ padding: '1.75rem', maxWidth: '1500px', margin: '0 auto' }}>
@@ -354,7 +592,7 @@ export default function Analytics({ session, language }) {
         <div>
           <h2 style={{ fontSize: '1.4rem', fontWeight: '700', color: 'var(--primary-color)' }}>Real-Time KPI Dashboard (v2.0)</h2>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            {kpiCount} KPI SCM-ERP &mdash; dihitung dari endpoint v2, bukan placeholder
+            {kpiCount} KPI SCM-ERP &mdash; dihitung dari endpoint v2, jumlah kartu dihitung otomatis
           </p>
         </div>
         <div style={{ backgroundColor: '#e0e7ff', color: '#4338ca', padding: '0.45rem 0.9rem', borderRadius: '2rem', fontSize: '0.8rem', fontWeight: '600' }}>
@@ -362,10 +600,30 @@ export default function Analytics({ session, language }) {
         </div>
       </div>
 
+      {m.hasDrift && (
+        <div id="kpi-drift-warning" style={{ display: 'flex', gap: '0.6rem', alignItems: 'flex-start', backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '0.7rem 0.9rem', borderRadius: '0.6rem', fontSize: '0.78rem', marginBottom: '1rem' }}>
+          <ShieldAlert size={16} style={{ marginTop: '0.1rem', flexShrink: 0 }} />
+          <div>
+            <strong>Sumber data tidak konsisten (selisih {fmtNum(m.driftPct, 2)}%)</strong>
+            <div style={{ marginTop: '0.2rem' }}>
+              {m.driftSources.map((s) => `${s.label}: ${formatIDR(s.value)}`).join(' · ')}
+            </div>
+            <div style={{ marginTop: '0.2rem' }}>
+              Penyebabnya store tanpa persistensi tunggal (instance serverless berbeda). Kartu di bawah memakai satu snapshot
+              (<code>inventory/balances</code>), tapi angka antar halaman bisa berbeda sampai DATABASE_URL/Supabase aktif.
+            </div>
+          </div>
+        </div>
+      )}
+
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', alignItems: 'center', marginBottom: '1.5rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', backgroundColor: sseConnected ? '#dcfce7' : '#fef3c7', color: sseConnected ? '#166534' : '#92400e', padding: '0.45rem 0.85rem', borderRadius: '0.6rem', fontSize: '0.8rem', fontWeight: '700' }}>
+        <div
+          id="sse-badge"
+          title={sseConnected ? 'Kanal SSE terbuka. Status live hanya jika event data benar-benar diterima.' : 'Kanal SSE tertutup'}
+          style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', backgroundColor: sseLive ? '#dcfce7' : '#fef3c7', color: sseLive ? '#166534' : '#92400e', padding: '0.45rem 0.85rem', borderRadius: '0.6rem', fontSize: '0.8rem', fontWeight: '700' }}
+        >
           <Radio size={16} />
-          {sseConnected ? 'SSE live (connected)' : 'SSE reconnect — polling 30s'}
+          {sseLabel}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', backgroundColor: '#eff6ff', color: '#1d4ed8', padding: '0.45rem 0.85rem', borderRadius: '0.6rem', fontSize: '0.8rem', fontWeight: '600' }}>
           <Activity size={16} />
@@ -376,100 +634,19 @@ export default function Analytics({ session, language }) {
         </button>
       </div>
 
-      {/* Executive */}
-      <SectionHeader title="Executive KPIs" icon={<Activity size={17} color="#4338ca" />} note="Nilai gudang, profitabilitas, kecepatan fulfillment" />
-      <div style={grid}>
-        <KpiCard title="Warehouse Valuation" value={formatIDR(m.inventoryValue)} sub="Stok × cost_price (executive-dashboard / balances)" level="info" />
-        <KpiCard title="Gross Margin (riil)" value={`${fmtNum(m.marginShown)}%`} sub={m.pnlHasRevenue ? 'Gross profit ÷ revenue (P&L)' : 'P&L belum ada penjualan — margin rata-rata dari finance/cogs'} level={m.marginShown >= 25 ? 'good' : m.marginShown >= 15 ? 'warn' : 'bad'} />
-        <KpiCard title="Idle Capital (>90 hari)" value={formatIDR(m.idleCapital)} sub={`${fmtNum(m.idleRatio)}% dari nilai gudang (inventory/aging.idle_capital)`} level={m.idleRatio <= 5 ? 'good' : m.idleRatio <= 10 ? 'warn' : 'bad'} />
-        <KpiCard title="Gross Profit" value={m.pnlHasRevenue ? formatIDR(m.grossProfit) : '—'} sub={m.pnlHasRevenue ? 'managerial/pnl — gross_revenue − cogs' : 'pnl.gross_revenue = 0 (belum ada penjualan periode ini)'} level={m.pnlHasRevenue ? 'info' : 'na'} />
-        <KpiCard title="Net Operating Profit" value={m.pnlHasRevenue ? formatIDR(m.netOperatingProfit) : '—'} sub={m.pnlHasRevenue ? 'managerial/pnl.net_operating_profit' : 'Butuh revenue/opex untuk menghitung NOP'} level={m.pnlHasRevenue ? (m.netOperatingProfit >= 0 ? 'good' : 'bad') : 'na'} />
-        <KpiCard title="Order-to-Delivery Lead Time" value={m.soCount || m.dnCount ? `${fmtNum(m.orderToDelivery)} hari` : '—'} sub={m.soCount || m.dnCount ? 'SO → Surat Jalan (median)' : 'Belum ada SO / surat jalan'} level={m.soCount || m.dnCount ? (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Picking/Packing Productivity" value={m.workerCount ? `${fmtNum(m.productivity)} task/pekerja` : '—'} sub={m.workerCount ? `managerial/worker-performance — ${m.workerCount} pekerja` : 'Belum ada data pekerja/pick-pack task'} level={m.workerCount ? (m.productivity >= 20 ? 'good' : 'warn') : 'na'} />
-      </div>
-
-      {/* Inventory / WMS */}
-      <SectionHeader title="Inventory / WMS" icon={<Boxes size={17} color="#4338ca" />} note="Perputaran modal, dead stock, traceability" />
-      <div style={grid}>
-        <KpiCard title="Stock Turnover" value={m.cogsTotal > 0 ? `${fmtNum(m.turnoverRatio, 2)}x/th` : '—'} sub={m.cogsTotal > 0 ? 'COGS ÷ stok rata-rata (run-rate 52 minggu)' : 'COGS 0 — belum ada pengeluaran barang (GI)'} level={m.cogsTotal > 0 ? (m.turnoverRatio >= 8 ? 'good' : m.turnoverRatio >= 4 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Idle Capital" value={formatIDR(m.idleCapital)} sub="Stok >90 hari = modal mengendap" level={m.idleRatio <= 5 ? 'good' : m.idleRatio <= 10 ? 'warn' : 'bad'} />
-        <KpiCard title="Slow / Dead Stock" value={formatIDR(slowDeadValue)} sub={`Bucket 31+ hari (total aging ${formatIDR(m.agingTotal)})`} level={agingTotalSafe(m) ? 'warn' : 'na'} />
-        <KpiCard title="Serial Traceability" value={m.serialProductCount ? `${fmtNum(m.serialCoverage)}%` : '—'} sub={`${m.serialCount} SN untuk ${m.serialProductCount} produk serial`} level={m.serialProductCount ? (m.serialCoverage >= 95 ? 'good' : m.serialCoverage >= 70 ? 'warn' : 'bad') : 'na'} />
-      </div>
-
-      {/* Stock aging chart */}
-      <div className="portlet" style={{ padding: '1.1rem', marginBottom: '1.75rem' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
-          <div style={{ fontWeight: '600', fontSize: '0.85rem', color: 'var(--text-main)' }}>Stock Aging (Rp per bucket)</div>
-          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>idle capital: {formatIDR(m.idleCapital)}</div>
+      {sections.map((section) => (
+        <div key={section.key}>
+          <SectionHeader title={section.title} icon={section.icon} note={section.note} />
+          <div style={grid}>
+            {section.cards.map((card, i) => <KpiCard key={`${section.key}-${i}`} {...card} />)}
+          </div>
+          {section.extra}
         </div>
-        <div style={{ height: '220px', width: '100%' }}>
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={m.agingData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} />
-              <YAxis tickFormatter={(v) => new Intl.NumberFormat('id-ID', { notation: 'compact' }).format(v)} axisLine={false} tickLine={false} tick={{ fontSize: 10 }} />
-              <Tooltip formatter={(v) => [formatIDR(v), 'Nilai stok']} />
-              <Bar dataKey="value" radius={[4, 4, 0, 0]}>
-                {m.agingData.map((entry, i) => <Cell key={`aging-${i}`} fill={entry.fill} />)}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      {/* SCM / QC Gate */}
-      <SectionHeader title="SCM / QC Gate" icon={<AlertTriangle size={17} color="#4338ca" />} note="Pengadaan: reorder, harga vendor, kualitas barang masuk" />
-      <div style={grid}>
-        <KpiCard title="Low Stock / Reorder" value={m.productCount ? `${m.lowStockCount} SKU` : '—'} sub={m.lowStockSkus.length ? `Contoh: ${m.lowStockSkus.join(', ')}` : 'Tidak ada SKU di bawah reorder point'} level={m.productCount ? (m.lowStockCount === 0 ? 'good' : m.lowStockCount <= 3 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Nilai Reorder (est.)" value={formatIDR(m.reorderValue)} sub="reorder_qty × cost_price" level="info" />
-        <KpiCard title="Vendor Best-Quote Savings" value={m.vendorSkus ? formatIDR(m.vendorSavings) : '—'} sub={m.vendorSkus ? `Rp/unit vs rata-rata quote — ${m.vendorSkus} SKU` : 'scm/vendor-prices belum punya quote per SKU'} level={m.vendorSkus ? 'good' : 'na'} />
-        <KpiCard title="Supplier Lead Time" value={m.supplierCount ? `${fmtNum(m.supplierLeadTime)} hari` : '—'} sub={`master/suppliers — ${m.supplierCount} supplier`} level={m.supplierCount ? (m.supplierLeadTime <= 7 ? 'good' : m.supplierLeadTime <= 14 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Supplier On-Time Rate" value={m.supplierOnTime ? `${fmtNum(m.supplierOnTime)}%` : '—'} sub={m.supplierOnTime ? 'Rata-rata on_time_rate supplier' : 'Belum ada on_time_rate terisi'} level={m.supplierOnTime ? (m.supplierOnTime >= 95 ? 'good' : m.supplierOnTime >= 85 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="QC Reject Rate" value={`${fmtNum(m.qcRejectRate)}%`} sub={`${m.qcInspections} inspeksi — pass ${fmtNum(m.qcPassRate)}%`} level={m.qcInspections === 0 ? 'na' : m.qcRejectRate <= 2 ? 'good' : m.qcRejectRate <= 5 ? 'warn' : 'bad'} />
-        <KpiCard title="Active PO (CapEx)" value={formatIDR(m.activeCapEx)} sub={`${m.openPOs} PO open / in-transit`} level="info" />
-      </div>
-
-      {/* BOM & Assembly */}
-      <SectionHeader title="BOM & Assembly" icon={<Package size={17} color="#4338ca" />} note="HPP perakitan & pemborosan" />
-      <div style={grid}>
-        <KpiCard title="Assembly COGS (BOM Rollup)" value={m.assemblyCount ? `${formatIDR(m.assemblyCOGS)}/unit` : '—'} sub={m.assemblyCount ? `Rata-rata ${m.assemblyCount} produk assembly (labor + overhead + scrap)` : 'Belum ada produk assembly'} level={m.assemblyCount ? 'info' : 'na'} />
-        <KpiCard title="Scrap / First-Pass Yield" value={m.scrapPct == null ? '—' : `${fmtNum(m.scrapPct, 2)}%`} sub={m.scrapPct == null ? 'Belum ada data scrap di komponen BOM' : m.scrapQty ? 'Scrap qty ÷ required qty' : 'Tidak ada scrap tercatat pada komponen BOM'} level={m.scrapPct == null ? 'na' : m.scrapQty ? (m.scrapPct <= 2 ? 'good' : m.scrapPct <= 5 ? 'warn' : 'bad') : 'info'} />
-      </div>
-
-      {/* Outbound */}
-      <SectionHeader title="Outbound / Surat Jalan" icon={<Truck size={17} color="#4338ca" />} note="Kecepatan kirim & akurasi pesanan" />
-      <div style={grid}>
-        <KpiCard title="Order-to-Delivery" value={m.soCount || m.dnCount ? `${fmtNum(m.orderToDelivery)} hari` : '—'} sub={`${m.soCount} SO → ${m.dnCount} surat jalan`} level={m.soCount || m.dnCount ? (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Order Fulfillment Rate" value={m.soCount ? `${fmtNum(m.otrRate)}%` : '—'} sub={m.soCount ? 'SO selesai ÷ total SO' : 'Belum ada sales order'} level={m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Perfect Order Rate" value={m.soCount ? `${fmtNum(m.perfectOrderRate)}%` : '—'} sub={m.soCount ? 'Composite: fulfillment × QC pass' : 'Butuh SO + inspeksi QC'} level={m.soCount ? (m.perfectOrderRate >= 95 ? 'good' : m.perfectOrderRate >= 90 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Cost per Order" value="—" sub="Belum ada data biaya gudang per order di endpoint v2" level="na" />
-      </div>
-
-      {/* Finance */}
-      <SectionHeader title="Finance & COGS" icon={<Coins size={17} color="#4338ca" />} note="HPP, margin per produk, likuiditas" />
-      <div style={grid}>
-        <KpiCard title="COGS / HPP" value={formatIDR(m.cogsTotal)} sub="Inventory movements (GI × unit_cost) → pnl.cogs" level="info" />
-        <KpiCard title="Avg Margin per Produk" value={m.avgProductMargin ? `${fmtNum(m.avgProductMargin)}%` : '—'} sub={m.worstMargins.length ? `Terendah: ${m.worstMargins.map((w) => `${w.sku} ${fmtNum(w.margin)}%`).join(', ')}` : 'finance/cogs belum mengembalikan baris margin'} level={m.avgProductMargin ? (m.avgProductMargin >= 25 ? 'good' : m.avgProductMargin >= 15 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Gross Margin % (P&L)" value={m.pnlHasRevenue ? `${fmtNum(m.grossMarginPct)}%` : '—'} sub={m.pnlHasRevenue ? 'Gross profit ÷ gross revenue' : 'P&L belum ada penjualan — lihat margin per produk di atas'} level={m.pnlHasRevenue ? (m.grossMarginPct >= 25 ? 'good' : m.grossMarginPct >= 15 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="DSO (AR)" value={m.arCount ? `${m.dso} hari` : '—'} sub={m.arCount ? `${m.arCount} invoice — ${m.overdueARCount} lewat 30 hari (${formatIDR(m.overdueARValue)})` : 'Belum ada AR invoice'} level={m.arCount ? (m.dso <= 45 ? 'good' : m.dso <= 60 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="DPO (AP)" value={m.apCount ? `${m.dpo} hari` : '—'} sub={m.apCount ? `${m.apCount} bill — makin panjang makin baik untuk cash` : 'Belum ada AP bill'} level={m.apCount ? (m.dpo >= 30 ? 'good' : 'warn') : 'na'} />
-      </div>
-
-      {/* Master data */}
-      <SectionHeader title="Master Data" icon={<Database size={17} color="#4338ca" />} note="Kualitas data yang menopang semua KPI di atas" />
-      <div style={grid}>
-        <KpiCard title="Data Accuracy" value={m.productCount ? `${fmtNum(m.dataAccuracy)}%` : '—'} sub={`${m.productCount} produk — sku/name/uom/category/cost/price lengkap`} level={m.productCount ? (m.dataAccuracy >= 95 ? 'good' : m.dataAccuracy >= 80 ? 'warn' : 'bad') : 'na'} />
-        <KpiCard title="Serial Flag Coverage" value={m.productCount ? `${fmtNum(((m.productCount - m.missingSerialFlag) / m.productCount) * 100)}%` : '—'} sub={`${m.missingSerialFlag} produk tanpa flag is_serial`} level={m.productCount ? (m.missingSerialFlag === 0 ? 'good' : 'warn') : 'na'} />
-      </div>
+      ))}
 
       <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textAlign: 'right', marginTop: '0.5rem' }}>
-        Sumber: endpoint v2 SCM-ERP &mdash; real-time via SSE <code>/api/stream</code> (event <code>moai:live-change</code>) + polling 30 detik.
+        Sumber: endpoint v2 SCM-ERP &mdash; SSE <code>/api/stream</code> (badge hijau hanya setelah event data diterima) + polling 30 detik.
       </div>
     </div>
   );
-}
-
-function agingTotalSafe(m) {
-  return (m.agingTotal || 0) > 0;
 }

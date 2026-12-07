@@ -322,6 +322,46 @@ async function runSuite() {
       await request('/v2/managerial/worker-performance');
     });
 
+    // KPI contract (QA KPI report): the dashboard must be able to compute a real
+    // BOM roll-up and real reorder thresholds, and the valuation endpoints must
+    // agree inside one request batch.
+    await test('Master products expose reorder_point (no hardcoded threshold)', async () => {
+      const rows = (await request('/v2/master/products')).filter((p) => Number(p.reorder_point) > 0);
+      if (!rows.length) throw new Error('no product carries reorder_point — KPI falls back to a constant');
+      const distinct = new Set(rows.map((p) => Number(p.reorder_point)));
+      if (distinct.size < 2) throw new Error('every SKU reports the same reorder_point — profile not per SKU');
+    });
+
+    await test('BOM payload supports a real roll-up (components + labor + overhead)', async () => {
+      const boms = await request('/v2/assembly/boms');
+      if (!Array.isArray(boms) || !boms.length) throw new Error('no BOM returned');
+      const b = boms.find((x) => Array.isArray(x.components) && x.components.length);
+      if (!b) throw new Error('BOM has no components array');
+      const c = b.components[0];
+      if (!c.component_sku && !c.sku) throw new Error('component rows missing sku');
+      if (!('qty' in c) || !('scrap_pct' in c)) throw new Error('component rows missing qty/scrap_pct');
+      if (!('labor_cost' in b) || !('overhead_cost' in b)) throw new Error('BOM missing labor_cost/overhead_cost');
+    });
+
+    await test('Valuation agrees across endpoints in one batch (drift < 0.5%)', async () => {
+      const [products, balances, exec] = await Promise.all([
+        request('/v2/master/products'),
+        request('/v2/inventory/balances'),
+        request('/v2/managerial/executive-dashboard'),
+      ]);
+      const fromMaster = (Array.isArray(products) ? products : []).reduce((a, p) => a + Number(p.cost_price) * Number(p.stock ?? p.stock_on_hand ?? 0), 0);
+      const fromBalances = Number(balances?.total_valuation) || 0;
+      const fromExec = Number(exec?.total_warehouse_valuation) || 0;
+      const values = [fromMaster, fromBalances, fromExec].filter((v) => v > 0);
+      if (values.length < 2) throw new Error('not enough valuation sources to compare');
+      const max = Math.max(...values);
+      const min = Math.min(...values);
+      const drift = ((max - min) / max) * 100;
+      if (drift > 0.5) {
+        throw new Error(`valuation drift ${drift.toFixed(2)}% (${values.map((v) => v.toLocaleString('id-ID')).join(' vs ')}) — store is not a single snapshot`);
+      }
+    });
+
     // 6. Team directory (tenant-scoped, previously Supabase-only)
     await test('POST /company-users (add member)', async () => {
       const email = `qa.team.${Date.now()}@kompakom.co.id`;
