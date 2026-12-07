@@ -3154,6 +3154,18 @@ app.post('/api/v2/rpc/ship-order', async (req, res) => {
 // NOTE: the authoritative health probe lives at the top of this file (it also
 // reports persistence mode). A duplicate handler here previously shadowed it.
 
+// Serve the built SPA when this repo is self-hosted (VPS). On Vercel the static
+// assets are served by the CDN, so this block is skipped there. The client uses
+// hash routing, so any non-API GET can safely fall back to index.html.
+const distDir = path.resolve(process.cwd(), 'dist');
+if (!process.env.VERCEL && fs.existsSync(distDir)) {
+  app.use(express.static(distDir, { index: false, maxAge: '1h' }));
+  app.get(/^\/(?!api\/|uploads\/).*/, (req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+    return res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
 // Start the HTTP listener whenever this file is run as a process (not on
 // Vercel Serverless). The old guard also required NODE_ENV !== 'production',
 // which made a properly configured self-hosted deployment (NODE_ENV=production)
