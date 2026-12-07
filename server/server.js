@@ -2,12 +2,12 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import { createClient } from '@supabase/supabase-js';
-import { scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { scryptSync, randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { calculateTotalValuation } from '../src/data/v2Data.js';
 import { bindSupabase, collection, ensureReady, persistAll, registerSeed, status as storeStatus } from './store.js';
-import { defaultSeed } from './seedData.js';
+import { defaultSeed, DEMO_COMPANY_NAME } from './seedData.js';
 import { getPool, createCompat, changes } from './db.js';
 
 // Auto-load .env file if it exists at project root
@@ -40,6 +40,20 @@ const app = express();
 
 // Middleware
 app.use(cors());
+
+// Every response advertises whether the write path is durable. QA Round 4
+// CRITICAL-2 found production answering 201 Created from an in-memory store:
+// the client (and QA) now get an explicit, machine-readable signal instead of
+// having to poll /api/health.
+app.use((req, res, next) => {
+  try {
+    const s = storeStatus();
+    res.setHeader('X-Store-Mode', s.mode || 'memory');
+    res.setHeader('X-Store-Durable', s.durable ? 'true' : 'false');
+  } catch { /* status must never break a request */ }
+  next();
+});
+
 // Generous JSON limit so bulk catalogue imports (e.g. PUT /api/v2/master/products)
 // are not rejected by the 100kb default.
 app.use(express.json({ limit: '10mb' }));
@@ -103,13 +117,27 @@ let fallbackHistory = [];
 // 0. HEALTHCHECK ENDPOINT
 // -------------------------------------------------------------
 app.get('/api/health', (req, res) => {
+  const persistence = storeStatus();
   res.json({
     status: 'healthy',
+    version: process.env.APP_VERSION || '2.0.0',
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
     supabase_connected: !!realSupabase,
     postgres_connected: Boolean(getPool()),
-    persistence: storeStatus()
+    persistence,
+    // Explicit readiness signal for the release gate: a deploy whose writes are
+    // not durable is not production-ready (QA Round 4 CRITICAL-2).
+    durable: persistence.durable,
+    warnings: persistence.durable ? [] : [
+      'Store is in memory: every write is lost when the instance recycles. Set DATABASE_URL (PostgreSQL/Neon) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY to enable durable persistence.'
+    ],
+    checks: {
+      auth: 'fail-closed',
+      auth_secret: AUTH_SECRET_SOURCE,
+      demo_access: DEMO_ACCESS_ALLOWED ? 'enabled' : 'disabled',
+      sse: 'enabled'
+    }
   });
 });
 
@@ -148,6 +176,14 @@ app.use('/uploads', express.static(path.join(process.cwd(), 'server', 'data', 'u
 // 1. AUTHENTICATION & USER PROFILE ENDPOINTS
 // -------------------------------------------------------------
 
+// Auth reads registered users straight from the store, which lives before the
+// v2 hydrate middleware — hydrate here or a cold serverless instance sees an
+// empty auth_users table and rejects every valid login.
+app.use('/api/auth', async (req, res, next) => {
+  try { await ensureReady(); } catch (err) { console.debug('[store] hydrate skipped:', err?.message); }
+  next();
+});
+
 // POST /api/auth/login
 app.post('/api/auth/login', async (req, res) => {
   const { email, password } = req.body;
@@ -178,7 +214,8 @@ app.post('/api/auth/login', async (req, res) => {
   if (!valid) return res.status(401).json({ error: 'Invalid email or password' });
 
   const sessionUser = { email: user.email, user_metadata: { company_name: user.company_name, role: user.role } };
-  return res.json({ session: { user: sessionUser, token: `moai_token_${Date.now()}` }, user: sessionUser, error: null });
+  const token = signSession({ sub: user.id || user.email, email: user.email, company_name: user.company_name, role: user.role });
+  return res.json({ session: { user: sessionUser, token }, user: sessionUser, error: null });
 });
 
 // POST /api/auth/register
@@ -236,7 +273,25 @@ app.post('/api/auth/register', async (req, res) => {
   try { await persistAll(); } catch (err) { console.error('[auth] persist failed:', err?.message || err); }
 
   const sessionUser = { email: user.email, user_metadata: { company_name: user.company_name, role: user.role } };
-  return res.status(201).json({ session: { user: sessionUser, token: `moai_token_${Date.now()}` }, user: sessionUser, error: null });
+  const token = signSession({ sub: user.id, email: user.email, company_name: user.company_name, role: user.role });
+  return res.status(201).json({ session: { user: sessionUser, token }, user: sessionUser, error: null });
+});
+
+// POST /api/auth/demo — Quick Demo Access.
+// Issues a *signed* session for the demo tenant instead of letting the client
+// fabricate a token. Anonymous requests without this token are rejected by the
+// v2 guard, so the demo is a real, auditable session rather than a bypass.
+app.post('/api/auth/demo', (req, res) => {
+  if (!DEMO_ACCESS_ALLOWED) {
+    return res.status(403).json({ error: 'Demo access is disabled', code: 'DEMO_DISABLED' });
+  }
+  const company = req.body?.company_name || DEMO_COMPANY_NAME;
+  const user = {
+    email: req.body?.email || 'admin@kompakom.co.id',
+    user_metadata: { company_name: company, role: 'Admin' }
+  };
+  const token = signSession({ sub: 'demo-user', email: user.email, company_name: company, role: 'Admin', demo: true });
+  return res.json({ session: { user, token }, user, error: null });
 });
 
 // POST /api/auth/logout
@@ -249,17 +304,27 @@ app.post('/api/auth/logout', async (req, res) => {
 
 // GET /api/auth/me
 app.get('/api/auth/me', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
     return res.status(401).json({ error: 'No authorization header provided' });
   }
-  const token = authHeader.replace(/^Bearer\s+/i, '');
+
+  const claims = verifySession(token);
+  if (claims) {
+    return res.json({
+      authenticated: true,
+      user: { email: claims.email, user_metadata: { company_name: claims.company_name, role: claims.role } }
+    });
+  }
+
   if (supabase) {
     const { data: { user }, error } = await supabase.auth.getUser(token);
     if (error || !user) return res.status(401).json({ error: 'Invalid or expired token' });
     return res.json({ user, authenticated: true });
   }
-  res.json({ authenticated: true });
+
+  return res.status(401).json({ error: 'Invalid or expired token' });
 });
 
 // POST /api/auth/forgot-password
@@ -277,7 +342,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 });
 
 // PUT /api/auth/profile
-app.put('/api/auth/profile', async (req, res) => {
+app.put('/api/auth/profile', authenticate, async (req, res) => {
   const { email, password, company_name, role } = req.body;
   const updates = {};
   if (email) updates.email = email;
@@ -301,7 +366,36 @@ app.put('/api/auth/profile', async (req, res) => {
     }
   }
 
-  return res.json({ success: true, message: 'Profile updated' });
+  // Local store (production default): patch the signed-in record, register the
+  // company, and mint a fresh session so the client's token carries the new
+  // company/role immediately (QA Round 4 HIGH-3 wrote straight to Supabase and
+  // silently did nothing when the SDK was unconfigured).
+  const claims = req.user || {};
+  const target = v2AuthUsers.find((u) => String(u.email).toLowerCase() === String(claims.email).toLowerCase());
+  if (target) {
+    if (updates.email) target.email = updates.email;
+    if (updates.password) target.password = updates.password;
+    if (updates.data) Object.assign(target, updates.data);
+  }
+  if (company_name) {
+    const name = updates.data.company_name;
+    if (!v2Companies.some((c) => String(c.name).toUpperCase() === name)) {
+      v2Companies.push({ id: `comp-${Date.now()}`, name, created_at: new Date().toISOString() });
+    }
+  }
+  try { await persistAll(); } catch (err) { console.error('[profile] persist failed:', err?.message || err); }
+
+  const next = {
+    sub: target?.id || claims.sub || claims.email,
+    email: updates.email || claims.email,
+    company_name: updates.data?.company_name || claims.company_name,
+    role: updates.data?.role || claims.role
+  };
+  return res.json({
+    success: true,
+    user: { email: next.email, user_metadata: { company_name: next.company_name, role: next.role } },
+    session: { token: signSession(next) }
+  });
 });
 
 // -------------------------------------------------------------
@@ -315,7 +409,15 @@ app.get('/api/companies', async (req, res) => {
     if (error) return res.status(500).json({ error: error.message });
     return res.json(data);
   }
-  res.json([{ name: 'MANUFACTURE' }, { name: 'DEFAULT' }]);
+  // Local store: the workspace list lives in the v2 `companies` collection so
+  // the signup datalist reflects tenants that actually exist.
+  const local = v2Companies.map((c) => ({ name: c.name })).filter((c) => c.name);
+  const names = new Set(local.map((c) => String(c.name).toUpperCase()));
+  const merged = [...local];
+  ['MANUFACTURE', 'DEFAULT'].forEach((n) => {
+    if (!names.has(n)) merged.push({ name: n });
+  });
+  res.json(merged);
 });
 
 // GET /api/companies/check?name=...
@@ -349,32 +451,63 @@ app.post('/api/companies', async (req, res) => {
 // 3. COMPANY USERS / RBAC ENDPOINTS (public.company_users)
 // -------------------------------------------------------------
 
-// GET /api/company-users?company_name=...
+// Tenant-scoped company directory. Previously these routes were unauthenticated
+// and returned [] whenever Supabase was absent, so Team Management was both
+// open and permanently empty in production.
+// Gate first: Express only applies middleware registered before a route.
+// Local-store collections must also be hydrated before these handlers read them
+// (the /api/v2 hydrate middleware is mounted further down the file).
+app.use(['/api/company-users', '/api/items', '/api/orders', '/api/suppliers'], async (req, res, next) => {
+  try { await ensureReady(); } catch (err) { console.debug('[store] hydrate skipped:', err?.message); }
+  next();
+});
+app.use('/api/company-users', authenticate);
+app.use('/api/items', authenticate);
+app.use('/api/orders', authenticate);
+app.use('/api/suppliers', authenticate);
+
+function tenantFor(req) {
+  return req.user?.company_name || req.query.company_name || req.body?.company_name || '';
+}
+
 app.get('/api/company-users', async (req, res) => {
-  const { company_name } = req.query;
+  const company = tenantFor(req);
+  if (!company) return res.status(400).json({ error: 'company_name is required' });
   if (supabase) {
-    let q = supabase.from('company_users').select('*');
-    if (company_name) q = q.eq('company_name', company_name);
-    const { data, error } = await q.order('created_at', { ascending: false });
+    const { data, error } = await supabase.from('company_users').select('*')
+      .eq('company_name', company).order('created_at', { ascending: false });
     if (error) return res.status(500).json({ error: error.message });
     return res.json(data);
   }
-  res.json([]);
+  res.json(v2CompanyUsers.filter((u) => String(u.company_name).toUpperCase() === String(company).toUpperCase()));
 });
 
 // POST /api/company-users
 app.post('/api/company-users', async (req, res) => {
-  const { company_name, user_email, role = 'Viewer' } = req.body;
-  if (!company_name || !user_email) {
+  const company = tenantFor(req);
+  const { user_email, role = 'Viewer' } = req.body;
+  if (!company || !user_email) {
     return res.status(400).json({ error: 'company_name and user_email are required' });
+  }
+  if (req.user?.role && req.user.role !== 'Admin' && !req.user.demo) {
+    return res.status(403).json({ error: 'Only Admins can manage team members' });
   }
 
   if (supabase) {
-    const { data, error } = await supabase.from('company_users').insert([{ company_name, user_email, role }]).select();
+    const { data, error } = await supabase.from('company_users').insert([{ company_name: company, user_email, role }]).select();
     if (error) return res.status(500).json({ error: error.message });
     return res.status(201).json(data);
   }
-  res.status(201).json([{ id: `cu-${Date.now()}`, company_name, user_email, role }]);
+
+  const existing = v2CompanyUsers.find((u) =>
+    String(u.company_name).toUpperCase() === String(company).toUpperCase() &&
+    String(u.user_email).toLowerCase() === String(user_email).toLowerCase());
+  if (existing) return res.status(409).json({ error: 'User already in directory' });
+
+  const member = { id: `cu-${Date.now()}`, company_name: company, user_email, role, created_at: new Date().toISOString() };
+  v2CompanyUsers.push(member);
+  try { await persistAll(); } catch (err) { console.error('[company-users] persist failed:', err?.message || err); }
+  return res.status(201).json([member]);
 });
 
 // DELETE /api/company-users/:id
@@ -383,9 +516,17 @@ app.delete('/api/company-users/:id', async (req, res) => {
   if (supabase) {
     const { error } = await supabase.from('company_users').delete().eq('id', id);
     if (error) return res.status(500).json({ error: error.message });
+    return res.json({ success: true, message: 'User deleted' });
   }
+  const idx = v2CompanyUsers.findIndex((u) => u.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'User not found' });
+  v2CompanyUsers.splice(idx, 1);
+  try { await persistAll(); } catch (err) { console.error('[company-users] persist failed:', err?.message || err); }
   res.json({ success: true, message: 'User deleted' });
 });
+
+// The legacy catalogue endpoints are not used by the UI any more; they must not
+// stay world-readable (QA Round 4 measured 200 without a token).
 
 // -------------------------------------------------------------
 // 4. ORDERS ENDPOINTS (public.orders)
@@ -1065,6 +1206,7 @@ const v2RTVCases = collection('rtv_cases');
 const v2RMACases = collection('rma_cases');
 const v2WorkerActivities = collection('worker_activities');
 const v2Companies = collection('companies');
+const v2CompanyUsers = collection('company_users');
 const v2AuthUsers = collection('auth_users');
 
 // --- Authentication guard for the v2 API (QA-02 fix) -----------------------
@@ -1073,40 +1215,93 @@ const v2AuthUsers = collection('auth_users');
 // ALLOW_DEMO_ACCESS is not set to "false".
 const DEMO_ACCESS_ALLOWED = String(process.env.ALLOW_DEMO_ACCESS ?? 'true').toLowerCase() !== 'false';
 
+// --- Session tokens -------------------------------------------------------
+// The v2 API must never be reachable without a verifiable session (QA Round 4,
+// CRITICAL-1: the previous guard failed open whenever Supabase was absent, so
+// production accepted anonymous reads AND writes).
+// Tokens are HMAC-signed by this server, which works with or without Supabase;
+// a hosted Supabase JWT is still accepted when Supabase is configured.
+// The secret must be stable across instances, otherwise a token minted by one
+// serverless instance is rejected by the next (randomBytes per cold start would
+// log every user out at random). Prefer AUTH_SECRET (set it in the hosting env);
+// the constant fallback keeps sessions working but is public, so /api/health
+// reports the source and the deploy checklist requires AUTH_SECRET.
+const AUTH_SECRET_SOURCE = process.env.AUTH_SECRET
+  ? 'env'
+  : (process.env.SUPABASE_SERVICE_ROLE_KEY ? 'supabase_service_role' : 'default');
+const AUTH_SECRET = process.env.AUTH_SECRET
+  || process.env.SUPABASE_SERVICE_ROLE_KEY
+  || 'moai-erp-default-session-secret-change-me';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+const signSession = (claims = {}) => {
+  const payload = Buffer.from(JSON.stringify({ ...claims, exp: Date.now() + SESSION_TTL_MS })).toString('base64url');
+  const sig = createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  return `moai_sess_${payload}.${sig}`;
+};
+
+const verifySession = (token) => {
+  if (!token || !String(token).startsWith('moai_sess_')) return null;
+  const [payload, sig] = String(token).slice('moai_sess_'.length).split('.');
+  if (!payload || !sig) return null;
+  const expected = createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  try {
+    if (!timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!claims.exp || claims.exp < Date.now()) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+};
+
 async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
-
-  // No auth backend configured (local dev / offline) -> allow.
-  if (!supabase) {
-    req.user = { email: 'local-dev', demo: true };
-    return next();
-  }
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication required', code: 'NO_TOKEN' });
   }
 
-  // Demo session issued by the client-side Quick Demo Access button.
-  if (token.startsWith('moai_demo_') || token.startsWith('moai_token_')) {
-    if (DEMO_ACCESS_ALLOWED) {
-      req.user = { email: 'demo@kompakom.co.id', demo: true };
-      return next();
-    }
-    return res.status(401).json({ error: 'Demo access is disabled', code: 'DEMO_DISABLED' });
+  // Server-issued session (works without Supabase configured).
+  const claims = verifySession(token);
+  if (claims) {
+    req.user = {
+      id: claims.sub,
+      email: claims.email,
+      company_name: claims.company_name,
+      role: claims.role,
+      demo: !!claims.demo
+    };
+    return next();
   }
 
-  try {
-    const { data, error } = await supabase.auth.getUser(token);
-    if (error || !data || !data.user) {
-      return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
-    }
-    req.user = { id: data.user.id, email: data.user.email };
-    return next();
-  } catch (err) {
-    console.warn('[auth] token verification failed:', err?.message || err);
-    return res.status(401).json({ error: 'Authentication failed', code: 'AUTH_ERROR' });
+  // A malformed/expired moai_sess_ token must not fall through to other paths.
+  if (String(token).startsWith('moai_sess_')) {
+    return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
   }
+
+  // Hosted Supabase session JWT (only when Supabase is configured).
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data || !data.user) {
+        return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
+      }
+      req.user = { id: data.user.id, email: data.user.email };
+      return next();
+    } catch (err) {
+      console.warn('[auth] token verification failed:', err?.message || err);
+      return res.status(401).json({ error: 'Authentication failed', code: 'AUTH_ERROR' });
+    }
+  }
+
+  // Fail closed: no verifiable session, no access.
+  return res.status(401).json({ error: 'Invalid or expired session', code: 'BAD_TOKEN' });
 }
 
 // Hydrate the cache before handling. For mutating requests the resulting write
@@ -2068,8 +2263,16 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
       id: `ap-${Date.now()}`,
       bill_no: `BILL-2026-${Math.floor(1000 + Math.random() * 9000)}`,
       vendor: targetGR?.supplier_name || 'Silicon Tech Global Ltd',
+      // Keep the procurement reference on the bill: the RTV/credit-note flow
+      // matches on it (QA Round 4 §7.2 — without it the credit note could never
+      // reduce the payable).
+      po_number: targetGR?.po_number || null,
+      grn_ref: targetGR?.gr_number || null,
+      grn_id: targetGR?.id || null,
+      ref_doc: targetGR?.po_number || targetGR?.gr_number || null,
       due_date: new Date(Date.now() + 30 * 86400000).toISOString().substring(0, 10),
       amount: apAmount,
+      credit_applied: 0,
       status: 'unpaid',
       term: 'NET 30'
     } : null;
@@ -2119,13 +2322,36 @@ app.get('/api/v2/scm/rtv', (req, res) => res.json(scopeCompany(v2RTVCases, req))
 app.post('/api/v2/scm/rtv', (req, res) => {
   // Create the return case as DRAFT. The physical goods-issue (RTV_OUT) and its
   // balance effect happen at /rtv/:id/ship — matching the two-step UI flow
-  // (create draft -> ship). Previously this forced SHIPPED and posted an
-  // RTV_OUT movement without touching stock.
+  // (create draft -> ship).
+  // Server-side validation (QA Round 4 §7.1): a return without SKU, quantity or
+  // value produced ledger rows with qty −1 / unit_cost 0 that never reduced
+  // inventory value. Reject it here regardless of what the form sends.
+  const body = req.body || {};
+  const sku = String(body.product_sku || body.sku || '').trim();
+  const qty = Number(body.qty);
+  if (!sku) {
+    return res.status(400).json({ error: 'product_sku is required', code: 'RTV_NO_SKU' });
+  }
+  if (!Number.isFinite(qty) || qty <= 0) {
+    return res.status(400).json({ error: 'qty must be greater than 0', code: 'RTV_BAD_QTY' });
+  }
+  const prod = v2Products.find(p => p.sku === sku);
+  const unitCost = Number(body.unit_cost) || Number(prod?.cost_price) || 0;
+  if (!unitCost || unitCost <= 0) {
+    return res.status(400).json({ error: 'unit_cost (or a costed product) is required', code: 'RTV_NO_VALUE' });
+  }
+  const refundAmount = Number(body.refund_amount) > 0 ? Number(body.refund_amount) : unitCost * qty;
+
   const newRTV = {
     id: `rtv-${Date.now()}`,
     rtv_number: `RTV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     status: 'DRAFT',
-    ...req.body
+    ...body,
+    product_sku: sku,
+    item_name: body.item_name || prod?.name || sku,
+    qty,
+    unit_cost: unitCost,
+    refund_amount: refundAmount
   };
   v2RTVCases.unshift(newRTV);
   res.status(201).json({ success: true, rtv: newRTV });
@@ -2146,6 +2372,7 @@ app.post('/api/v2/scm/rtv/:id/ship', (req, res) => {
   const itemName = rtv.item_name || rtv.product_name;
   const qty = Number(rtv.qty || 1);
   const prod = v2Products.find(p => (rtv.product_sku && p.sku === rtv.product_sku) || p.name === itemName);
+  const unitCost = Number(rtv.unit_cost) || Number(prod?.cost_price) || 0;
   const mov = {
     id: `mov-${Date.now()}`,
     movement_type: 'RTV_OUT',
@@ -2154,25 +2381,34 @@ app.post('/api/v2/scm/rtv/:id/ship', (req, res) => {
     qty: -qty,
     bin_code: rtv.bin_code || 'RMA-HOLD-01',
     ref_doc: rtv.credit_note_no,
-    unit_cost: Number(prod?.cost_price) || 0,
+    unit_cost: unitCost,
     created_at: rtv.shipped_at,
     created_by: 'Return Admin'
   };
   v2Movements.unshift(mov);
   if (prod) prod.stock = Math.max(0, (Number(prod.stock) || 0) - qty);
 
-  // Apply the credit note against the linked AP bill.
+  // Apply the credit note against the linked AP bill (match by explicit id,
+  // PO number, or GRN reference — the bill now stores both).
   let apBill = null;
-  const refund = Number(rtv.refund_amount || 0);
+  const refund = Number(rtv.refund_amount || 0) || unitCost * qty;
   if (refund > 0) {
     apBill = v2ApBills.find(b =>
       (rtv.ap_bill_id && b.id === rtv.ap_bill_id) ||
-      (rtv.po_number && (b.po_number === rtv.po_number || b.ref_doc === rtv.po_number))
+      (rtv.po_number && (b.po_number === rtv.po_number || b.ref_doc === rtv.po_number)) ||
+      (rtv.grn_number && (b.grn_ref === rtv.grn_number || b.ref_doc === rtv.grn_number))
     );
-    if (apBill) apBill.amount = Math.max(0, Number(apBill.amount || 0) - refund);
+    if (apBill) {
+      apBill.credit_applied = Number(apBill.credit_applied || 0) + refund;
+      apBill.amount = Math.max(0, Number(apBill.amount || 0) - refund);
+      apBill.credits = [
+        ...(Array.isArray(apBill.credits) ? apBill.credits : []),
+        { credit_note_no: rtv.credit_note_no, amount: refund, rtv_id: rtv.id, at: rtv.shipped_at }
+      ];
+    }
   }
 
-  res.json({ success: true, rtv, movement: mov, ap_bill: apBill });
+  res.json({ success: true, rtv, movement: mov, ap_bill: apBill, credit_applied: apBill ? refund : 0 });
 });
 
 // --- MODULE 4: BOM & PC ASSEMBLY ENGINE ENDPOINTS ---

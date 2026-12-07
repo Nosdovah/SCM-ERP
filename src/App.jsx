@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import { supabase } from './supabaseClient';
 import './index.css';
 import Auth from './components/Auth';
 import Settings from './components/Settings';
@@ -16,6 +15,9 @@ import OutboundV2 from './components/v2/OutboundV2';
 import FinanceV2 from './components/v2/FinanceV2';
 import ManagerialV2 from './components/v2/ManagerialV2';
 import FlowGuide from './components/FlowGuide';
+import ErrorBoundary from './components/ErrorBoundary';
+import StoreHealthBanner from './components/StoreHealthBanner';
+import { apiService } from './services/apiService';
 
 // --- Route slugs (hash-based; no router dependency) ---------------------------
 // Each page gets a stable URL slug so it can be deep-linked and QA'd directly.
@@ -79,41 +81,32 @@ function App() {
     localStorage.removeItem('moai_auth_session');
     localStorage.removeItem('moai_auth_token');
     localStorage.removeItem('moai_demo_mode');
-    if (supabase) {
-      try {
-        await supabase.auth.signOut();
-      } catch (e) {
-        console.error('Error signing out:', e);
-      }
-    }
     setSession(null);
   };
 
+  // Validate the stored session against the API instead of the Supabase SDK.
+  // QA Round 4 P2: App.jsx was the last direct Supabase dependency, and with no
+  // SDK client it never revalidated anything — an expired or forged token in
+  // localStorage kept the whole UI open.
   useEffect(() => {
-    if (!supabase) return;
-
-    supabase.auth.getSession().then(({ data: { session: remoteSession } }) => {
-      // Only set session if a valid remote session exists; do NOT overwrite valid local demo session with null
-      if (remoteSession) {
-        setSession(remoteSession);
-      }
-    });
-
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, remoteSession) => {
-      if (event === 'SIGNED_OUT') {
-        handleLogout();
-      } else if (remoteSession) {
-        setSession(remoteSession);
-      }
-    });
-
-    return () => subscription.unsubscribe();
+    const token = localStorage.getItem('moai_auth_token');
+    if (!token) return;
+    apiService.auth.me()
+      .then((me) => {
+        if (!me?.authenticated) throw new Error('not authenticated');
+      })
+      .catch(() => {
+        localStorage.removeItem('moai_auth_session');
+        localStorage.removeItem('moai_auth_token');
+        localStorage.removeItem('moai_demo_mode');
+        setSession(null);
+      });
   }, []);
 
   useEffect(() => {
     if (session) {
       localStorage.setItem('moai_auth_session', JSON.stringify(session));
-      localStorage.setItem('moai_auth_token', session.token || session.access_token || 'moai_demo_token');
+      localStorage.setItem('moai_auth_token', session.token || session.access_token || '');
     }
   }, [session]);
 
@@ -149,16 +142,31 @@ function App() {
     return (
       <Auth
         onGoToHelp={() => setCurrentView('help')}
-        onDemoLogin={(demoSession) => {
-          const sessionWithToken = {
-            ...demoSession,
-            token: 'moai_token_' + Date.now(),
-            access_token: 'moai_token_' + Date.now()
-          };
+        onDemoLogin={async (demoSession) => {
+          // Quick Demo Access now exchanges a real, server-signed session token.
+          // Previously the client invented `moai_token_<ts>`, which the API
+          // accepted as a bypass (QA Round 4 CRITICAL-1).
+          let token = demoSession?.token || demoSession?.session?.token || null;
+          let user = demoSession?.user || demoSession?.session?.user || null;
+          if (!token) {
+            try {
+              const data = await apiService.auth.demo({ company_name: user?.user_metadata?.company_name });
+              token = data?.session?.token || null;
+              user = user || data?.user || null;
+            } catch (err) {
+              alert('Demo login gagal: ' + (err?.message || 'unknown error'));
+              return;
+            }
+          }
+          if (!token) {
+            alert('Demo login gagal: token tidak diterima dari server.');
+            return;
+          }
+          const sessionWithToken = { user, token, access_token: token };
           setSession(sessionWithToken);
           localStorage.setItem('moai_demo_mode', 'true');
           localStorage.setItem('moai_auth_session', JSON.stringify(sessionWithToken));
-          localStorage.setItem('moai_auth_token', sessionWithToken.token);
+          localStorage.setItem('moai_auth_token', token);
         }}
       />
     );
@@ -180,6 +188,10 @@ function App() {
           )}
           {/* Content Area */}
           <div className="content-area">
+            <div className="px-1 pb-3">
+              <StoreHealthBanner />
+            </div>
+            <ErrorBoundary key={currentView} label={currentView}>
             {currentView === 'help' ? <HelpDictionary language={language} onOpenTutorial={() => setForceTutorial(true)} /> :
              currentView === 'settings' ? <Settings session={session} language={language} /> :
              currentView === 'analytics' ? <Analytics session={session} language={language} /> :
@@ -190,6 +202,7 @@ function App() {
              currentView === 'finance' ? <FinanceV2 session={session} language={language} activeFeature={currentFeature} onFeatureChange={(f) => setCurrentView('finance', f)} /> :
              currentView === 'managerial' ? <ManagerialV2 session={session} language={language} /> :
              <InventoryManagementV2 session={session} language={language} activeFeature={currentFeature} onFeatureChange={(f) => setCurrentView('inventory', f)} />}
+            </ErrorBoundary>
           </div>
         </main>
       </div>
