@@ -551,6 +551,19 @@ async function runSuite() {
       if (foreign.length) throw new Error(`leaked ${foreign.length} rows from another tenant`);
     });
 
+    await test('P&L and executive dashboard share one margin basis', async () => {
+      const pnl = await request('/v2/managerial/pnl');
+      const exec = await request('/v2/managerial/executive-dashboard');
+      if (pnl.gross_margin_pct === undefined) throw new Error('pnl does not expose gross_margin_pct');
+      if (Number(exec.gross_margin_pct) !== Number(pnl.gross_margin_pct)) {
+        throw new Error(`margin differs: exec ${exec.gross_margin_pct} vs pnl ${pnl.gross_margin_pct}`);
+      }
+      if (Number(exec.total_sales_revenue) !== Number(pnl.gross_revenue)) {
+        throw new Error(`revenue differs: exec ${exec.total_sales_revenue} vs pnl ${pnl.gross_revenue}`);
+      }
+      if (Number(pnl.gross_margin_pct) === 15) throw new Error('margin is still the hardcoded 15%');
+    });
+
     await test('Valuation agrees across endpoints in one batch (drift < 0.5%)', async () => {
       const [products, balances, exec] = await Promise.all([
         request('/v2/master/products'),
