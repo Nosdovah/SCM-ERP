@@ -18,6 +18,25 @@ export default function Settings({ session, language }) {
   const [teamMembers, setTeamMembers] = useState([]);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('Viewer');
+
+  // Billing / invoice issuer profile (QA run 5 #2 & #4)
+  const [billing, setBilling] = useState(null);
+  const [billingMsg, setBillingMsg] = useState(null);
+  const [billingSaving, setBillingSaving] = useState(false);
+
+  const BILLING_FIELDS = [
+    { key: 'legal_name', label: 'Nama Perusahaan (di faktur)' },
+    { key: 'address', label: 'Alamat' },
+    { key: 'city', label: 'Kota' },
+    { key: 'postal_code', label: 'Kode Pos' },
+    { key: 'npwp', label: 'NPWP' },
+    { key: 'phone', label: 'Telepon' },
+    { key: 'email', label: 'Email Penagihan' },
+    { key: 'bank_name', label: 'Nama Bank' },
+    { key: 'bank_account', label: 'No. Rekening' },
+    { key: 'bank_holder', label: 'Atas Nama Rekening' },
+    { key: 'invoice_note', label: 'Catatan di Faktur (mis. "Pembayaran paling lambat sesuai termin")' }
+  ];
   
   const userCompany = session?.user?.user_metadata?.company_name;
   const userRole = session?.user?.user_metadata?.role || 'Viewer';
@@ -33,6 +52,11 @@ export default function Settings({ session, language }) {
       apiService.company.list()
         .then((data) => { if (!ignore && Array.isArray(data)) setCompaniesList(data); })
         .catch((err) => { console.warn('[settings] company list failed:', err?.message); });
+    }
+    if (activeTab === 'billing') {
+      apiService.company.profile()
+        .then((data) => { if (!ignore && data) setBilling({ ...data }); })
+        .catch((err) => { if (!ignore) setBillingMsg({ type: 'error', text: err?.message || 'Gagal memuat profil faktur' }); });
     }
     return () => {
       ignore = true;
@@ -102,6 +126,24 @@ export default function Settings({ session, language }) {
     }
   };
 
+  const handleSaveBilling = async (e) => {
+    e.preventDefault();
+    if (!billing) return;
+    setBillingMsg(null);
+    setBillingSaving(true);
+    try {
+      const payload = { ...billing };
+      ['billing', 'id', 'company_name', 'created_at', 'updated_at', 'missing'].forEach((k) => delete payload[k]);
+      const saved = await apiService.company.saveProfile(payload);
+      setBilling({ ...saved });
+      setBillingMsg({ type: 'success', text: 'Profil faktur disimpan. Invoice berikutnya memakai data ini; invoice lama tetap memakai snapshot saat terbit.' });
+    } catch (err) {
+      setBillingMsg({ type: 'error', text: err?.message || 'Gagal menyimpan profil faktur' });
+    } finally {
+      setBillingSaving(false);
+    }
+  };
+
   return (
     <div className="help-page animate-fade-in" style={{ maxWidth: '800px', margin: '0 auto', padding: '2rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2rem' }}>
@@ -123,6 +165,13 @@ export default function Settings({ session, language }) {
           onClick={() => setActiveTab('team')}
         >
           {language === 'id' ? 'Manajemen Tim' : 'Team Management'}
+        </button>
+        <button
+          id="tab-billing"
+          style={{ padding: '0.75rem 1.5rem', background: 'none', border: 'none', borderBottom: activeTab === 'billing' ? '3px solid var(--primary-color)' : '3px solid transparent', color: activeTab === 'billing' ? 'var(--primary-color)' : 'var(--text-muted)', fontWeight: '600', cursor: 'pointer' }}
+          onClick={() => setActiveTab('billing')}
+        >
+          {language === 'id' ? 'Faktur & PPN' : 'Billing & Tax'}
         </button>
       </div>
 
@@ -163,6 +212,70 @@ export default function Settings({ session, language }) {
         </div>
         <button type="submit" className="btn btn-primary" style={{ alignSelf: 'flex-start', padding: '0.75rem 1.5rem' }}>{language === 'id' ? 'Perbarui Profil' : 'Update Profile'}</button>
       </form>
+        </div>
+      ) : activeTab === 'billing' ? (
+        <div style={{ maxWidth: '640px' }}>
+          <p style={{ marginBottom: '1.25rem', color: 'var(--text-muted)' }}>
+            Data ini dipakai sebagai kop faktur: nama badan, alamat, NPWP, rekening pembayaran, dan pengaturan PPN.
+          </p>
+          {billingMsg && (
+            <div style={{ padding: '0.9rem 1rem', marginBottom: '1rem', borderRadius: '0.5rem', backgroundColor: billingMsg.type === 'error' ? '#fee2e2' : '#dcfce7', color: billingMsg.type === 'error' ? '#b91c1c' : '#15803d', border: `1px solid ${billingMsg.type === 'error' ? '#f87171' : '#86efac'}`, fontSize: '0.85rem' }}>
+              {billingMsg.text}
+            </div>
+          )}
+          {billing?.billing && !billing.billing.complete && (
+            <div id="billing-incomplete" style={{ padding: '0.9rem 1rem', marginBottom: '1rem', borderRadius: '0.5rem', backgroundColor: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: '0.82rem' }}>
+              Faktur belum lengkap — isi: <strong>{billing.billing.missing.join(', ')}</strong>
+            </div>
+          )}
+          {!billing ? (
+            <div style={{ color: 'var(--text-muted)' }}>Memuat profil faktur…</div>
+          ) : (
+            <form onSubmit={handleSaveBilling} style={{ display: 'flex', flexDirection: 'column', gap: '1rem', background: 'white', padding: '1.5rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
+              {BILLING_FIELDS.map((f) => (
+                <div key={f.key}>
+                  <label style={{ display: 'block', marginBottom: '0.35rem', fontWeight: '500', color: 'var(--text-main)', fontSize: '0.85rem' }}>{f.label}</label>
+                  <input
+                    id={`billing-${f.key}`}
+                    type="text"
+                    value={billing[f.key] || ''}
+                    onChange={(e) => setBilling({ ...billing, [f.key]: e.target.value })}
+                    style={{ padding: '0.6rem 0.7rem', borderRadius: '0.5rem', border: '1px solid var(--border-color)', width: '100%', outline: 'none' }}
+                  />
+                </div>
+              ))}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', fontWeight: '600' }}>
+                  <input
+                    id="billing-ppn-enabled"
+                    type="checkbox"
+                    checked={!!billing.ppn_enabled}
+                    onChange={(e) => setBilling({ ...billing, ppn_enabled: e.target.checked })}
+                  />
+                  Pungut PPN
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <label style={{ fontSize: '0.85rem', fontWeight: '600' }}>Tarif (%)</label>
+                  <input
+                    id="billing-ppn-rate"
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.01"
+                    value={billing.ppn_rate ?? 11}
+                    onChange={(e) => setBilling({ ...billing, ppn_rate: e.target.value })}
+                    style={{ padding: '0.4rem 0.6rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', width: '90px' }}
+                  />
+                </div>
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  {billing.ppn_enabled ? 'Faktur menampilkan DPP + PPN.' : 'Faktur mencetak "PPN tidak dipungut".'}
+                </span>
+              </div>
+              <button type="submit" id="btn-save-billing" disabled={billingSaving} className="btn btn-primary" style={{ alignSelf: 'flex-start', padding: '0.7rem 1.4rem', opacity: billingSaving ? 0.7 : 1 }}>
+                {billingSaving ? 'Menyimpan…' : 'Simpan Profil Faktur'}
+              </button>
+            </form>
+          )}
         </div>
       ) : (
         <div style={{ display: 'flex', gap: '2rem', alignItems: 'flex-start' }}>
