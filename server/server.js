@@ -1776,7 +1776,11 @@ function registerMasterEntityCrud(cfg) {
     if (!name) return res.status(400).json({ error: `${label} name is required` });
     const code = String(next.code || '').trim().toUpperCase() || cur.code;
 
-    const clash = arr.find(x => x !== cur && !isArchivedRow(x) && (
+    // Scope the clash check to this tenant: another company owning a client with
+    // the same generated code must not block an edit here (QA run 6 — editing a
+    // client answered 409 "code CLI-R5LEGACY17 already exists").
+    const clash = arr.find(x => x !== cur && !isArchivedRow(x)
+      && (!x.company_name || !req.companyName || x.company_name === req.companyName) && (
       String(x.code || '').toUpperCase() === code ||
       String(x.name || '').trim().toLowerCase() === name.toLowerCase()
     ));
@@ -3532,6 +3536,90 @@ function findArInvoice(idOrNo, req) {
   return v2ArInvoices.find((a) => (a.id === idOrNo || a.inv_no === idOrNo) && visibleTo(a, req)) || null;
 }
 
+// Invoices issued before billing identity existed carry no NPWP/address snapshot
+// and no stored total (QA run 6 #2/#4). Read paths fill the gaps from the client
+// master and the line amounts, so a document never prints blanks for data the
+// tenant already has, and a total is always a number.
+function arBillingView(inv, req) {
+  if (!inv) return inv;
+  const client = inv.client_id
+    ? v2Clients.find((c) => c.id === inv.client_id && visibleTo(c, req))
+    : findClientByName(inv.client, req);
+  const dpp = numOr0(inv.dpp ?? inv.amount);
+  const rate = numOr0(inv.tax_rate);
+  const tax = inv.tax_amount != null ? numOr0(inv.tax_amount) : Math.round((dpp * rate) / 100);
+  const total = inv.total != null ? numOr0(inv.total) : dpp + tax;
+  const paid = ['paid', 'void'].includes(String(inv.status || '').toLowerCase());
+  const term = inv.term || client?.payment_terms || 'NET 30';
+  const clientDays = parsePaymentTerm(client?.payment_terms);
+  const invDays = inv.term_days != null ? numOr0(inv.term_days) : (parsePaymentTerm(term) ?? 30);
+  return {
+    ...inv,
+    client_address: inv.client_address || client?.billing_address || '',
+    client_npwp: inv.client_npwp || client?.npwp || '',
+    client_email: inv.client_email || client?.email || '',
+    dpp,
+    tax_rate: rate,
+    tax_amount: tax,
+    total,
+    balance: inv.balance != null ? numOr0(inv.balance) : (paid ? 0 : total),
+    term,
+    client_term: client?.payment_terms || null,
+    term_days: invDays,
+    // Legacy invoices still carry the hardcoded NET 30 while the client master
+    // says otherwise — surface it instead of silently showing a wrong due date.
+    term_mismatch: Boolean(clientDays != null && clientDays !== invDays),
+    identity_from_master: (!inv.client_npwp && Boolean(client?.npwp)) || (!inv.client_address && Boolean(client?.billing_address)),
+    total_was_missing: inv.total == null
+  };
+}
+
+// One-shot repair for invoices issued before invoices carried billing identity
+// or a stored total. Dry run by default; `?dry_run=false` persists and audits.
+app.post('/api/v2/finance/ar-invoices/repair-billing', (req, res) => {
+  const dryRun = String(req.query.dry_run ?? (req.body && req.body.dry_run) ?? 'true') !== 'false';
+  const changes = [];
+  for (const inv of liveCompany(v2ArInvoices, req)) {
+    const view = arBillingView(inv, req);
+    const patch = {};
+    if (!inv.client_npwp && view.client_npwp) patch.client_npwp = view.client_npwp;
+    if (!inv.client_address && view.client_address) patch.client_address = view.client_address;
+    if (!inv.client_email && view.client_email) patch.client_email = view.client_email;
+    if (inv.dpp == null) patch.dpp = view.dpp;
+    if (inv.tax_amount == null) patch.tax_amount = view.tax_amount;
+    if (inv.tax_rate == null) patch.tax_rate = view.tax_rate;
+    if (inv.total == null) patch.total = view.total;
+    if (inv.balance == null) patch.balance = view.balance;
+    if (inv.term == null) patch.term = view.term;
+    if (inv.term_days == null) patch.term_days = view.term_days;
+    // Unpaid invoices still reflect the client's current terms; a paid or void
+    // document keeps the date it was settled on.
+    if (String(inv.status || '').toLowerCase() === 'unpaid' && /^\d{4}-\d{2}-\d{2}/.test(String(inv.issue_date || ''))) {
+      // The client's own term wins: legacy invoices were issued with a hardcoded
+      // NET 30 even for a NET 21 client, so the stored term is the bug, not the
+      // source of truth. Paid/void documents keep the date they were settled on.
+      const days = parsePaymentTerm(view.client_term) ?? parsePaymentTerm(view.term);
+      if (days != null) {
+        const want = new Date(new Date(`${String(inv.issue_date).substring(0, 10)}T00:00:00Z`).getTime() + days * 86400000)
+          .toISOString().substring(0, 10);
+        if (inv.due_date !== want) {
+          patch.due_date = want;
+          patch.term = view.client_term || view.term;
+          patch.term_days = days;
+        }
+      }
+    }
+    if (Object.keys(patch).length) changes.push({ id: inv.id, inv_no: inv.inv_no, client: inv.client, patch });
+  }
+  if (dryRun) return res.json({ dry_run: true, count: changes.length, changes });
+  for (const ch of changes) {
+    const inv = v2ArInvoices.find((x) => x.id === ch.id);
+    if (inv) Object.assign(inv, ch.patch);
+  }
+  if (changes.length) audit(req, 'REPAIR', 'ar_invoices', { count: changes.length, invoices: changes.map((c) => c.inv_no) });
+  res.json({ dry_run: false, count: changes.length, changes });
+});
+
 // The invoice mirrors the delivery note (client, lines, qty, price), never the
 // sales order: the old handler copied the SO and produced a fixed Rp 168 jt AR.
 function createArFromDeliveryNote(sj, req) {
@@ -3833,7 +3921,7 @@ app.put('/api/v2/company/profile', (req, res) => {
   res.json({ ...profile, billing: profileBillingStatus(profile) });
 });
 
-app.get('/api/v2/finance/ar-invoices', (req, res) => res.json(liveCompany(v2ArInvoices, req)));
+app.get('/api/v2/finance/ar-invoices', (req, res) => res.json(liveCompany(v2ArInvoices, req).map((a) => arBillingView(a, req))));
 
 // --- Invoice delivery: send / email / notify / print (QA run 5 #1) ----------
 // There is no mail transport in a self-hosted install, so the send is recorded
@@ -3865,7 +3953,7 @@ function deliverInvoice(req, res, channel) {
   const smtpConfigured = Boolean(process.env.SMTP_URL || process.env.SMTP_HOST);
   res.json({
     success: true,
-    invoice: inv,
+    invoice: arBillingView(inv, req),
     channel: via,
     to: to || null,
     transport: smtpConfigured ? 'smtp' : 'recorded',
@@ -3895,12 +3983,13 @@ app.get('/api/v2/finance/ar-invoices/:id/print', (req, res) => {
   const inv = findArInvoice(req.params.id, req);
   if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
   const profile = companyProfile(req);
+  const view = arBillingView(inv, req);
   if (String(req.query.format || '').toLowerCase() === 'json') {
-    return res.json({ invoice: inv, issuer: profile, billing: profileBillingStatus(profile), html_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print` });
+    return res.json({ invoice: view, issuer: profile, billing: profileBillingStatus(profile), html_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print` });
   }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
-  res.send(renderInvoiceHtml(inv, profile));
+  res.send(renderInvoiceHtml(view, profile));
 });
 
 app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
@@ -4521,9 +4610,34 @@ async function repairLegacyFractionalStock() {
   return { count: broken.length, skus: broken.map((p) => p.sku) };
 }
 
+// Invoices written before the total was stored carry `total: undefined`, which
+// makes every Σ invoice.total in the KPI a silent NaN (QA run 6). The amounts are
+// derivable, so fill them once at boot; identity and due dates stay a deliberate
+// action (`POST /finance/ar-invoices/repair-billing`).
+async function repairLegacyInvoiceTotals() {
+  try { await ensureReady(); } catch (err) { return { error: 'hydrate' }; }
+  const broken = v2ArInvoices.filter((a) => a.total == null || a.dpp == null || a.tax_amount == null || a.balance == null);
+  if (!broken.length) return { count: 0 };
+  for (const inv of broken) {
+    const dpp = numOr0(inv.dpp ?? inv.amount);
+    const rate = numOr0(inv.tax_rate);
+    const tax = inv.tax_amount != null ? numOr0(inv.tax_amount) : Math.round((dpp * rate) / 100);
+    const total = inv.total != null ? numOr0(inv.total) : dpp + tax;
+    if (inv.dpp == null) inv.dpp = dpp;
+    if (inv.tax_rate == null) inv.tax_rate = rate;
+    if (inv.tax_amount == null) inv.tax_amount = tax;
+    if (inv.total == null) inv.total = total;
+    if (inv.balance == null) inv.balance = ['paid', 'void'].includes(String(inv.status || '').toLowerCase()) ? 0 : total;
+  }
+  try { await persistAll(); } catch (err) { console.error('[invoice-repair] persist failed:', err?.message); }
+  console.log(`[invoice-repair] filled totals on ${broken.length} invoice(s)`);
+  return { count: broken.length };
+}
+
 if (!process.env.VERCEL) {
   const PORT = process.env.PORT || 5000;
   repairLegacyFractionalStock().catch((err) => console.error('[stock-repair] failed:', err?.message));
+  repairLegacyInvoiceTotals().catch((err) => console.error('[invoice-repair] failed:', err?.message));
   app.listen(PORT, () => {
     console.log(`====================================================`);
     console.log(`🚀 MOAI SCM-ERP REST API Server running on port ${PORT}`);
