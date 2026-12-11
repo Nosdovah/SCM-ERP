@@ -3193,6 +3193,20 @@ app.post('/api/v2/outbound/delivery-notes', (req, res) => {
       return res.status(out.error.status).json(out.error.body);
     }
     movements.push(out.movement);
+
+    // Serialised goods: the serials leave stock with the note, otherwise the
+    // traceability KPI divides every SN ever built by the units left on hand.
+    if (l.prod.is_serial) {
+      const mine = v2Serials
+        .filter((s) => s.sku === l.sku && String(s.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(s, req))
+        .slice(0, l.qty);
+      mine.forEach((s) => {
+        s.status = 'SHIPPED';
+        s.ref_doc_out = sj.sj_number;
+        s.shipped_at = sj.shipped_at;
+        s.client_name = sj.client_name;
+      });
+    }
   }
 
   so.status = 'SHIPPED';

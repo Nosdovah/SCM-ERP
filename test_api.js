@@ -478,6 +478,26 @@ async function runSuite() {
       });
     });
 
+    await test('Shipping a serialised unit marks its serial SHIPPED', async () => {
+      const prods = listOf(await request('/v2/master/products'));
+      const serialSku = prods.find((p) => p.is_serial && Number(p.stock) > 0);
+      if (!serialSku) {
+        console.log('\n   (no serialised stock in this tenant — skipped)');
+        return;
+      }
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST', body: JSON.stringify({ client_name: 'QA SERIAL CLIENT', items: [{ sku: serialSku.sku, qty: 1, unit_price: Number(serialSku.unit_price) || 1000 }] })
+      });
+      const res = await request('/v2/outbound/delivery-notes', {
+        method: 'POST', body: JSON.stringify({ so_number: so.so_number })
+      });
+      const sjNo = res.delivery_note?.sj_number;
+      const serials = listOf(await request('/v2/inventory/serials'));
+      const shipped = serials.filter((s) => s.sku === serialSku.sku && String(s.status).toUpperCase() === 'SHIPPED');
+      if (!shipped.length) throw new Error('serial was not marked SHIPPED on delivery');
+      if (!shipped.some((s) => s.ref_doc_out === sjNo)) throw new Error('serial is not linked to the delivery note');
+    });
+
     await test('VOID documents are excluded from KPIs (unless include_void=true)', async () => {
       const p = listOf(await request('/v2/master/products'))[0];
       const po = await request('/v2/scm/purchase-orders', {
