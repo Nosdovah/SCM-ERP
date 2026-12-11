@@ -1233,6 +1233,7 @@ const v2WorkerActivities = collection('worker_activities');
 const v2Companies = collection('companies');
 const v2CompanyUsers = collection('company_users');
 const v2AuthUsers = collection('auth_users');
+const v2AuditTrail = collection('audit_trail');
 
 // --- Authentication guard for the v2 API (QA-02 fix) -----------------------
 // Requires a valid Supabase session JWT for every /api/v2 request.
@@ -1376,21 +1377,112 @@ app.use('/api/v2', authenticate);
 // header). Reads are filtered to that tenant; writes are stamped with it so
 // each company's records stay isolated. An untagged record (legacy/shared) is
 // visible to every tenant; a tagged record is visible ONLY to its company.
+// Shared visibility rule for one row and one caller.
+// Untagged rows belong to the DEMO tenant that was seeded, NOT to everybody:
+// treating them as "shared" is what let tenant MECHANIC JAYA read the 15 demo
+// products and Rp 713 jt of another workspace's valuation (QA simulasi, isolasi
+// tenant bocor).
+function visibleTo(row, req) {
+  const want = req && req.companyName ? String(req.companyName).trim().toUpperCase() : null;
+  if (!want) return true;
+  if (!row || typeof row !== 'object') return true;
+  const c = row.company_name;
+  if (!c) return want === String(DEMO_COMPANY_NAME).trim().toUpperCase();
+  return String(c).trim().toUpperCase() === want;
+}
+
 function scopeCompany(arr, req) {
   const companyName = req && req.companyName;
   if (!companyName || !Array.isArray(arr)) return arr;
-  const want = String(companyName).trim().toUpperCase();
-  return arr.filter((it) => {
-    if (!it || typeof it !== 'object') return true;
-    const c = it.company_name;
-    if (!c) return true; // untagged (legacy/shared) => visible to all
-    return String(c).trim().toUpperCase() === want;
-  });
+  return arr.filter((it) => visibleTo(it, req));
+}
+
+// Tenant stamp for rows the server creates itself (movements, serials, bills).
+// An untagged row is treated as DEMO data, so forgetting this made a tenant's
+// own COGS/GI ledger invisible to its own KPI (QA simulasi tenant leak).
+function stampRow(row, req) {
+  if (!row) return row;
+  if (!row.company_name) row.company_name = req?.companyName || null;
+  return row;
+}
+
+// A document that is VOID must not feed KPIs or "open document" counts, while
+// the UI can still ask for the full archive with ?include_void=true (QA
+// simulasi B5: 2 SO / 3 SJ were all VOID yet the dashboard reported them).
+function liveCompany(arr, req) {
+  const rows = scopeCompany(arr, req);
+  const includeVoid = String(req?.query?.include_void || '').toLowerCase() === 'true';
+  if (includeVoid) return rows;
+  return rows.filter((r) => String(r?.status || '').toUpperCase() !== 'VOID');
+}
+
+// ---- document helpers -------------------------------------------------------
+const numOr0 = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const lineQty = (l) => numOr0(l.qty ?? l.qty_ordered ?? l.quantity ?? l.qty_received);
+const linePrice = (l) => numOr0(l.unit_price ?? l.price ?? l.unit_cost ?? l.cost_price ?? l.cost);
+
+// Documents used to be stored with no total at all, so KPI "Active PO (CapEx)"
+// always read Rp 0 while two POs were open (QA simulasi B4).
+function docTotal(items, unitFallbackOf) {
+  if (!Array.isArray(items)) return 0;
+  return items.reduce((acc, l) => {
+    const qty = lineQty(l);
+    const unit = linePrice(l) || (unitFallbackOf ? numOr0(unitFallbackOf(l)) : 0);
+    return acc + qty * unit;
+  }, 0);
+}
+
+// Stock ledger direction. The ledger used to do `stock += qty` regardless of
+// movement_type, so an OUT movement with a positive qty INCREASED stock (QA
+// simulasi B2). Direction now comes from an explicit field or the type.
+const MOVEMENT_IN = new Set(['IN', 'GRN_IN', 'ADJ_IN', 'RETURN_IN', 'RTV_IN', 'ASM_IN', 'TRF_IN', 'QC_RELEASE', 'PURCHASE_IN', 'RECEIPT', 'PRODUCTION_IN']);
+const MOVEMENT_OUT = new Set(['OUT', 'GI', 'ADJ_OUT', 'RTV_OUT', 'ASM_OUT', 'TRF_OUT', 'SCRAP', 'SO_OUT', 'SALES_OUT', 'DELIVERY', 'CONSUMPTION']);
+
+function resolveDirection(type, explicit) {
+  const d = String(explicit || '').toUpperCase();
+  if (d === 'IN' || d === 'OUT') return d;
+  const t = String(type || '').toUpperCase();
+  if (MOVEMENT_IN.has(t)) return 'IN';
+  if (MOVEMENT_OUT.has(t)) return 'OUT';
+  return null;
+}
+
+function applyStockMovement({ req, sku, qty, direction, type, note, bin_code, ref_doc, unit_cost, created_by, allow_negative }) {
+  const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+  if (!prod) return { error: { status: 404, body: { error: `SKU ${sku} not found for this tenant`, code: 'MOV_SKU_NOT_FOUND' } } };
+  const stock = numOr0(prod.stock);
+  if (direction === 'OUT' && qty > stock && !allow_negative) {
+    return { error: { status: 409, body: { error: `Insufficient stock for ${sku}: available ${stock}, requested ${qty}`, code: 'MOV_INSUFFICIENT_STOCK', available: stock } } };
+  }
+  const signed = direction === 'IN' ? qty : -qty;
+  prod.stock = stock + signed;
+  const movement = {
+    id: `mov-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    company_name: prod.company_name || req.companyName || null,
+    movement_type: type,
+    direction,
+    sku,
+    product_name: prod.name,
+    qty: signed,
+    qty_abs: qty,
+    bin_code: bin_code || prod.bin_code || 'PB-A-1-01',
+    ref_doc: ref_doc || null,
+    unit_cost: numOr0(unit_cost) || numOr0(prod.cost_price),
+    note: note || '',
+    created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+    created_by: created_by || (req.user?.email || 'system')
+  };
+  v2Movements.unshift(stampRow(movement, req));
+  return { movement, prod };
 }
 
 app.use('/api/v2', (req, res, next) => {
-  const src = req.query.company_name || req.headers['x-company'];
-  req.companyName = src ? String(src) : null;
+  // The tenant is the authenticated user's company; the query parameter is only
+  // a hint and may not widen the scope. Previously an omitted ?company_name=
+  // returned every tenant's rows.
+  const claimed = req.user?.company_name ? String(req.user.company_name) : null;
+  const requested = req.query.company_name || req.headers['x-company'];
+  req.companyName = claimed || (requested ? String(requested) : null);
   // Stamp writes with the caller's company so new records are tenant-tagged.
   if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
       && !req.body.company_name && req.companyName) {
@@ -1464,14 +1556,45 @@ app.get('/api/v2/master/products', async (req, res) => {
 });
 
 app.post('/api/v2/master/products', async (req, res) => {
+  const body = { ...(req.body || {}) };
+  const { reorder_point, reorder_qty, min_stock, max_stock, safety_stock, abc_class, bin_default } = body;
+  ['reorder_point', 'reorder_qty', 'min_stock', 'max_stock', 'safety_stock', 'abc_class', 'bin_default']
+    .forEach((k) => delete body[k]);
   const newProduct = {
     id: `prod-${Date.now()}`,
-    ...req.body,
-    unit_price: Number(req.body.unit_price) || 0,
-    cost_price: Number(req.body.cost_price) || 0,
-    stock: Number(req.body.stock) || 0,
+    ...body,
+    // Ownership: an untagged row reads as DEMO data and disappears for the
+    // tenant that just created it (QA simulasi tenant leak).
+    company_name: body.company_name || req.companyName,
+    unit_price: Number(body.unit_price) || 0,
+    cost_price: Number(body.cost_price) || 0,
+    stock: Number(body.stock) || 0,
     created_at: new Date().toISOString()
   };
+
+  // Reorder thresholds live in product_operational; accepting them here keeps
+  // the KPI from silently falling back to a constant (QA KPI K-02).
+  if ([reorder_point, reorder_qty, min_stock, max_stock, safety_stock, abc_class, bin_default].some((v) => v !== undefined)) {
+    const sku = String(newProduct.sku || '').trim();
+    if (sku) {
+      const existing = v2ProductOperational.find((o) => o.sku === sku && (!o.company_name || o.company_name === newProduct.company_name));
+      const patchRow = {
+        sku,
+        company_name: newProduct.company_name,
+        reorder_point: reorder_point !== undefined ? Number(reorder_point) : undefined,
+        reorder_qty: reorder_qty !== undefined ? Number(reorder_qty) : undefined,
+        min_stock: min_stock !== undefined ? Number(min_stock) : undefined,
+        max_stock: max_stock !== undefined ? Number(max_stock) : undefined,
+        safety_stock: safety_stock !== undefined ? Number(safety_stock) : undefined,
+        abc_class: abc_class,
+        bin_default: bin_default,
+        updated_at: new Date().toISOString()
+      };
+      Object.keys(patchRow).forEach((k) => patchRow[k] === undefined && delete patchRow[k]);
+      if (existing) Object.assign(existing, patchRow);
+      else v2ProductOperational.push({ id: `po-${Date.now()}`, ...patchRow });
+    }
+  }
 
   if (supabase) {
     try {
@@ -1582,10 +1705,18 @@ function registerMasterEntityCrud(cfg) {
     const name = String(body.name || '').trim();
     if (!name) return res.status(400).json({ error: `${label} name is required` });
 
-    const code = String(body.code || '').trim().toUpperCase() || autoCode(name);
-    const live = activeRows(arr);
-    if (live.some(x => String(x.code || '').toUpperCase() === code)) {
+    // Duplicates are only duplicates inside the same tenant: two companies may
+    // legitimately own a supplier called the same thing (QA simulasi tenant leak).
+    const live = activeRows(arr).filter((x) => !x.company_name || x.company_name === req.companyName);
+    let code = String(body.code || '').trim().toUpperCase() || autoCode(name);
+    if (String(body.code || '').trim() && live.some(x => String(x.code || '').toUpperCase() === code)) {
       return res.status(409).json({ error: `${label} code "${code}" already exists` });
+    }
+    // Auto-codes truncate the name, so two similar names collide; suffix instead.
+    let suffix = 2;
+    while (live.some(x => String(x.code || '').toUpperCase() === code)) {
+      code = `${autoCode(name)}-${suffix}`;
+      suffix += 1;
     }
     if (live.some(x => String(x.name || '').trim().toLowerCase() === name.toLowerCase())) {
       return res.status(409).json({ error: `${label} "${name}" already exists` });
@@ -1598,6 +1729,7 @@ function registerMasterEntityCrud(cfg) {
       ...pick(body, base),
       name,
       code,
+      company_name: req.companyName,
       is_active: true,
       created_at: new Date().toISOString()
     };
@@ -1760,6 +1892,10 @@ registerMasterEntityCrud({
     address: s.address !== undefined ? String(s.address).trim() : cur.address,
     payment_terms: s.payment_terms !== undefined ? String(s.payment_terms).trim() : cur.payment_terms,
     lead_time_days: s.lead_time_days !== undefined ? (Number(s.lead_time_days) || 0) : cur.lead_time_days,
+    // These two were dropped by the whitelist: PUT answered 200 and the value
+    // never changed, so Supplier On-Time Rate stayed "—" (QA simulasi B7).
+    on_time_rate: s.on_time_rate !== undefined ? s.on_time_rate : cur.on_time_rate,
+    defect_rate: s.defect_rate !== undefined ? s.defect_rate : cur.defect_rate,
     is_principal: s.is_principal !== undefined ? !!s.is_principal : cur.is_principal
   }),
   refCollections: [
@@ -1860,21 +1996,33 @@ app.get('/api/v2/master/operational', (req, res) => {
 app.get('/api/v2/inventory/movements', (req, res) => res.json(scopeCompany(v2Movements, req)));
 
 app.post('/api/v2/inventory/movements', (req, res) => {
-  const movement = {
-    id: `mov-${Date.now()}`,
-    ...req.body,
-    qty: Number(req.body.qty) || 0,
-    created_at: new Date().toISOString().replace('T', ' ').substring(0, 16)
-  };
-  // Golden rule: Insert-only into immutable ledger
-  v2Movements.unshift(movement);
+  const b = req.body || {};
+  const sku = b.sku || b.product_sku;
+  const type = String(b.movement_type || b.type || '').toUpperCase();
+  const qty = Math.abs(numOr0(b.qty));
 
-  // Update corresponding product stock
-  const prod = v2Products.find(p => p.sku === movement.sku || p.name === movement.product_name);
-  if (prod) {
-    prod.stock = Math.max(0, prod.stock + movement.qty);
+  if (!sku) return res.status(400).json({ error: 'sku is required', code: 'MOV_NO_SKU' });
+  if (!qty) return res.status(400).json({ error: 'qty must be greater than 0', code: 'MOV_BAD_QTY' });
+  const direction = resolveDirection(type, b.direction);
+  if (!direction) {
+    return res.status(400).json({
+      error: `Unknown movement_type "${type || '(empty)'}"`,
+      code: 'MOV_BAD_TYPE',
+      allowed: [...MOVEMENT_IN, ...MOVEMENT_OUT]
+    });
   }
-  res.status(201).json(movement);
+
+  const out = applyStockMovement({
+    req, sku, qty, direction, type,
+    note: b.note || b.reason || '',
+    bin_code: b.bin_code,
+    ref_doc: b.ref_doc,
+    unit_cost: b.unit_cost,
+    created_by: b.created_by,
+    allow_negative: !!b.allow_negative
+  });
+  if (out.error) return res.status(out.error.status).json(out.error.body);
+  return res.status(201).json(out.movement);
 });
 
 app.get('/api/v2/inventory/balances', async (req, res) => {
@@ -1951,7 +2099,7 @@ app.get('/api/v2/inventory/serials/:serial_no', (req, res) => {
 
 app.post('/api/v2/inventory/serials', (req, res) => {
   const newSN = { id: `sn-${Date.now()}`, ...req.body, created_at: new Date().toISOString() };
-  v2Serials.unshift(newSN);
+  v2Serials.unshift(stampRow(newSN, req));
   res.status(201).json(newSN);
 });
 
@@ -1992,7 +2140,7 @@ app.post('/api/v2/inventory/transfers', (req, res) => {
     created_by: 'Inventory Staff'
   };
 
-  v2Movements.unshift(movIn, movOut);
+  v2Movements.unshift(stampRow(movIn, req), stampRow(movOut, req));
   res.status(201).json({ success: true, ref: refCode, movements: [movOut, movIn] });
 });
 
@@ -2021,7 +2169,7 @@ app.post('/api/v2/inventory/adjustments', (req, res) => {
     created_by: 'Supervisor'
   };
 
-  v2Movements.unshift(mov);
+  v2Movements.unshift(stampRow(mov, req));
   if (prod) prod.stock = Math.max(0, prod.stock + numQty);
   res.status(201).json({ success: true, movement: mov });
 });
@@ -2084,7 +2232,7 @@ app.post('/api/v2/inventory/stock-setup', (req, res) => {
         created_at: stamp,
         created_by: actor
       };
-      v2Movements.unshift(mov);
+      v2Movements.unshift(stampRow(mov, req));
       changed += 1;
     }
 
@@ -2176,16 +2324,35 @@ app.post('/api/v2/inventory/rma', (req, res) => {
 });
 
 // --- MODULE 3: SUPPLY CHAIN MANAGEMENT (SCM) ENDPOINTS ---
-app.get('/api/v2/scm/purchase-orders', (req, res) => res.json(scopeCompany(v2PurchaseOrders, req)));
+app.get('/api/v2/scm/purchase-orders', (req, res) => res.json(liveCompany(v2PurchaseOrders, req)));
 
 app.post('/api/v2/scm/purchase-orders', (req, res) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) {
+    return res.status(400).json({ error: 'Purchase order requires at least one item line', code: 'PO_NO_ITEMS' });
+  }
+  if (!b.supplier_name && !b.supplier) {
+    return res.status(400).json({ error: 'Purchase order requires a supplier', code: 'PO_NO_SUPPLIER' });
+  }
+  const total = docTotal(items, (l) => numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.cost_price));
+  if (!(total > 0)) {
+    return res.status(400).json({ error: 'Purchase order value is zero — set unit_price on the lines', code: 'PO_ZERO_VALUE' });
+  }
   const newPO = {
     id: `po-${Date.now()}`,
-    po_number: `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-    status: 'APPROVED',
+    po_number: b.po_number || `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    supplier_name: b.supplier_name || b.supplier,
+    status: b.status || 'APPROVED',
     order_date: new Date().toISOString().substring(0, 10),
     expected_date: new Date(Date.now() + 7 * 86400000).toISOString().substring(0, 10),
-    ...req.body
+    currency: b.currency || 'IDR',
+    ...b,
+    company_name: b.company_name || req.companyName,
+    items,
+    items_count: items.length,
+    total,
+    total_amount: total
   };
   v2PurchaseOrders.unshift(newPO);
   res.status(201).json(newPO);
@@ -2239,19 +2406,108 @@ app.post('/api/v2/scm/requisitions/:id/convert', (req, res) => {
   res.json({ success: true, message: 'PR successfully converted to PO', purchase_order: newPO });
 });
 
-app.get('/api/v2/scm/goods-receipts', (req, res) => res.json(scopeCompany(v2GRNList, req)));
+app.get('/api/v2/scm/goods-receipts', (req, res) => res.json(liveCompany(v2GRNList, req)));
 
 app.post('/api/v2/scm/goods-receipts', (req, res) => {
+  const b = req.body || {};
+  const poNumber = b.po_number || b.po_id;
+  const items = Array.isArray(b.items) && b.items.length
+    ? b.items
+    : (b.product_sku ? [{ sku: b.product_sku, name: b.product_name, qty: b.qty, unit_cost: b.unit_cost }] : []);
+  if (!items.length) {
+    return res.status(400).json({ error: 'Goods receipt requires at least one item line', code: 'GRN_NO_ITEMS' });
+  }
+  if (!poNumber) {
+    return res.status(400).json({ error: 'Goods receipt requires a purchase order reference', code: 'GRN_NO_PO' });
+  }
+  const po = v2PurchaseOrders.find((p) => p.id === poNumber || p.po_number === poNumber);
+  if (!po && !b.allow_without_po) {
+    return res.status(404).json({ error: `Purchase order ${poNumber} not found`, code: 'GRN_PO_NOT_FOUND' });
+  }
+  for (const l of items) {
+    const sku = l.sku || l.product_sku;
+    const qty = lineQty(l);
+    if (!sku) return res.status(400).json({ error: 'Each line needs a sku', code: 'GRN_LINE_NO_SKU' });
+    if (qty <= 0) return res.status(400).json({ error: `qty for ${sku} must be greater than 0`, code: 'GRN_LINE_BAD_QTY' });
+    if (!v2Products.find((p) => p.sku === sku && visibleTo(p, req))) {
+      return res.status(400).json({ error: `SKU ${sku} does not exist in this tenant`, code: 'GRN_LINE_BAD_SKU' });
+    }
+  }
+
+  // Value comes from the PO line price when present, else the product cost.
+  const unitOf = (l) => {
+    const poLine = (po?.items || []).find((x) => (x.sku || x.product_sku) === (l.sku || l.product_sku));
+    return linePrice(l) || linePrice(poLine || {}) || numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.cost_price);
+  };
+  const total = docTotal(items, unitOf);
+
   const newGR = {
     id: `grn-${Date.now()}`,
     gr_number: `GRN-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    company_name: b.company_name || req.companyName,
+    po_number: po?.po_number || poNumber,
+    po_id: po?.id || null,
+    supplier_name: b.supplier_name || po?.supplier_name || null,
     status: 'PENDING_QC',
-    bin_code: 'QC-IN-01',
+    bin_code: b.bin_code || 'QC-IN-01',
     received_at: new Date().toISOString(),
-    ...req.body
+    items: items.map((l) => ({
+      sku: l.sku || l.product_sku,
+      name: l.name || l.product_name || v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.name,
+      qty: lineQty(l),
+      unit_cost: unitOf(l)
+    })),
+    total,
+    total_amount: total,
+    ...b,
+    items: items.map((l) => ({
+      sku: l.sku || l.product_sku,
+      name: l.name || l.product_name || v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.name,
+      qty: lineQty(l),
+      unit_cost: unitOf(l)
+    })),
+    total,
+    total_amount: total,
+    status: 'PENDING_QC'
   };
   v2GRNList.unshift(newGR);
-  res.status(201).json(newGR);
+
+  // The QC gate needs a record, otherwise the inspection queue is empty and KPI
+  // "QC Reject Rate" can never leave 0% (QA simulasi B3).
+  const inspection = {
+    id: `qc-${Date.now()}`,
+    company_name: newGR.company_name,
+    qc_number: `QC-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    gr_number: newGR.gr_number,
+    gr_id: newGR.id,
+    po_number: newGR.po_number,
+    supplier_name: newGR.supplier_name,
+    sku: newGR.items.map((i) => i.sku).join(', '),
+    qty: newGR.items.reduce((a, i) => a + numOr0(i.qty), 0),
+    status: 'PENDING',
+    result: null,
+    inspected_at: null,
+    inspected_by: null
+  };
+  v2QCInspections.unshift(inspection);
+
+  res.status(201).json({ ...newGR, qc_inspection: inspection });
+});
+
+// QC release must go through the inspection action: flipping the status with a
+// PUT/PATCH used to skip both the stock movement and the inspection record.
+app.put('/api/v2/scm/goods-receipts/:id', (req, res) => {
+  const target = v2GRNList.find((g) => g.id === req.params.id || g.gr_number === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Goods receipt not found' });
+  const next = String(req.body?.status || '').toUpperCase();
+  if (next === 'QC_RELEASED' || next === 'RELEASED' || next === 'QC_PASSED') {
+    return res.status(400).json({
+      error: 'Use POST /api/v2/scm/qc-inspections/:ref/action { action: "PASS" } — status alone cannot release stock',
+      code: 'QC_GATE_REQUIRED'
+    });
+  }
+  Object.assign(target, req.body, { status: req.body?.status || target.status });
+  res.json(target);
 });
 
 app.get('/api/v2/scm/qc-inspections', (req, res) => res.json(scopeCompany(v2QCInspections, req)));
@@ -2267,8 +2523,33 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
   );
 
   if (action === 'PASS' || action === 'RELEASE') {
-    if (qc) qc.status = 'PASSED';
-    if (targetGR) targetGR.status = 'QC_RELEASED';
+    if (!targetGR) {
+      return res.status(404).json({ success: false, status: 'NOT_FOUND', message: `No GRN matched reference "${req.params.id}".` });
+    }
+    // Idempotency: releasing twice would double the stock and the AP bill.
+    if (String(targetGR.status).toUpperCase() === 'QC_RELEASED') {
+      return res.status(409).json({ success: false, status: 'ALREADY_RELEASED', message: `GRN ${targetGR.gr_number} is already QC_RELEASED` });
+    }
+    const inspection = qc || {
+      id: `qc-${Date.now()}`,
+      company_name: targetGR.company_name || req.companyName,
+      qc_number: `QC-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+      gr_number: targetGR.gr_number,
+      gr_id: targetGR.id,
+      po_number: targetGR.po_number,
+      supplier_name: targetGR.supplier_name,
+      sku: (targetGR.items || []).map((i) => i.sku).join(', '),
+      qty: (targetGR.items || []).reduce((a, i) => a + numOr0(i.qty), 0),
+      status: 'PENDING'
+    };
+    if (!qc) v2QCInspections.unshift(inspection);
+    inspection.status = 'PASSED';
+    inspection.result = 'PASS';
+    inspection.inspected_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    inspection.inspected_by = req.user?.email || 'QC Inspector';
+    inspection.note = note || 'Lolos inspeksi segel dan boot test';
+    targetGR.status = 'QC_RELEASED';
+    targetGR.released_at = inspection.inspected_at;
 
     // Derive released lines from the GRN (items[] if provided, else the legacy
     // product_sku/qty pair) instead of a hardcoded CPU+15.
@@ -2287,8 +2568,10 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
     for (const ln of rawLines) {
       const qty = Number(ln.qty) || 0;
       if (!ln.sku || qty <= 0) continue;
-      const prod = v2Products.find(p => p.sku === ln.sku);
-      const unitCost = Number(prod?.cost_price) || 0;
+      const prod = v2Products.find(p => p.sku === ln.sku && visibleTo(p, req));
+      const poLine = (v2PurchaseOrders.find(p => p.po_number === targetGR?.po_number || p.id === targetGR?.po_id)?.items || [])
+        .find(x => (x.sku || x.product_sku) === ln.sku);
+      const unitCost = numOr0(ln.unit_cost) || linePrice(poLine || {}) || numOr0(prod?.cost_price);
       if (prod) prod.stock = (Number(prod.stock) || 0) + qty;
       apAmount += unitCost * qty;
       movements.push({
@@ -2305,11 +2588,14 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
         created_by: 'QC Inspector'
       });
     }
-    for (const m of movements) v2Movements.unshift(m);
+    for (const m of movements) v2Movements.unshift(stampRow(m, req));
 
     const apBill = apAmount > 0 ? {
       id: `ap-${Date.now()}`,
       bill_no: `BILL-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+      // Owned by the tenant that received the goods; an untagged bill is treated
+      // as DEMO data and disappears from that tenant's AP list.
+      company_name: targetGR?.company_name || req.companyName,
       vendor: targetGR?.supplier_name || 'Silicon Tech Global Ltd',
       // Keep the procurement reference on the bill: the RTV/credit-note flow
       // matches on it (QA Round 4 §7.2 — without it the credit note could never
@@ -2336,7 +2622,14 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
   }
 
   // Reject / RTV
-  if (qc) qc.status = 'REJECTED';
+  if (qc) {
+    qc.status = 'REJECTED';
+    qc.result = 'REJECT';
+    qc.inspected_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
+    qc.inspected_by = req.user?.email || 'QC Inspector';
+    qc.note = note || 'Ditolak saat inspeksi';
+  }
+  if (targetGR) targetGR.status = 'QC_REJECTED';
   res.json({ success: true, status: 'REJECTED', message: 'Item rejected and quarantined for vendor return.' });
 });
 
@@ -2433,7 +2726,7 @@ app.post('/api/v2/scm/rtv/:id/ship', (req, res) => {
     created_at: rtv.shipped_at,
     created_by: 'Return Admin'
   };
-  v2Movements.unshift(mov);
+  v2Movements.unshift(stampRow(mov, req));
   if (prod) prod.stock = Math.max(0, (Number(prod.stock) || 0) - qty);
 
   // Apply the credit note against the linked AP bill (match by explicit id,
@@ -2480,7 +2773,10 @@ app.post('/api/v2/assembly/boms', (req, res) => {
 app.get('/api/v2/assembly/orders', (req, res) => res.json(scopeCompany(v2AssemblyOrders, req)));
 
 app.post('/api/v2/assembly/orders', (req, res) => {
-  const qty = Number(req.body.qty_to_build) || 1;
+  // The UI/QA send either qty_to_build or qty; reading only one of them silently
+  // turned "build 2" into "build 1" (QA simulasi B6).
+  const qty = Number(req.body.qty_to_build ?? req.body.qty ?? 1) || 0;
+  if (!(qty > 0)) return res.status(400).json({ error: 'qty_to_build must be greater than 0', code: 'ASM_BAD_QTY' });
   const bom = findBOM(req.body.target_sku) || v2BOMs[0];
   if (!bom) return res.status(400).json({ error: 'No BOM recipe defined. Create one first.' });
   const outputSku = bom.output_sku || bom.target_sku;
@@ -2491,6 +2787,19 @@ app.post('/api/v2/assembly/orders', (req, res) => {
     return acc + cost * (Number(c.qty) || 0);
   }, 0);
   const totalUnitHPP = materialCost + (Number(bom.labor_cost) || 0) + (Number(bom.overhead_cost) || 0);
+
+  // Refuse to issue an order the warehouse cannot fulfil.
+  const shortages = (bom.components || [])
+    .map((c) => {
+      const sku = c.component_sku || c.sku;
+      const need = (Number(c.qty) || 0) * qty;
+      const have = numOr0(v2Products.find((p) => p.sku === sku && visibleTo(p, req))?.stock);
+      return need > have ? { sku, need, have } : null;
+    })
+    .filter(Boolean);
+  if (shortages.length) {
+    return res.status(409).json({ error: 'Insufficient components for this build', code: 'ASM_INSUFFICIENT_COMPONENTS', shortages });
+  }
 
   const newOrder = {
     id: `asm-${Date.now()}`,
@@ -2545,8 +2854,50 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
     });
   });
 
-  const outputProd = v2Products.find(p => p.sku === order.sku);
-  if (outputProd) outputProd.stock = (Number(outputProd.stock) || 0) + order.qty_to_build;
+  // The finished good must exist as a product, otherwise the ASM_IN cannot be
+  // booked and Serial Traceability stays empty forever (QA simulasi B6).
+  let outputProd = v2Products.find(p => p.sku === order.sku);
+  const unitHPP = order.qty_to_build > 0 ? (numOr0(order.total_cost) / order.qty_to_build) : 0;
+  if (!outputProd) {
+    outputProd = {
+      id: `prod-${Date.now()}`,
+      company_name: order.company_name || req.companyName,
+      sku: order.sku,
+      name: order.product_name || order.sku,
+      category: 'PREBUILT',
+      item_type: 'PREBUILT',
+      uom: 'UNIT',
+      cost_price: Math.round(unitHPP),
+      unit_price: Math.round(unitHPP * 1.25),
+      stock: 0,
+      is_assembly: true,
+      is_serial: true,
+      created_at: new Date().toISOString()
+    };
+    v2Products.unshift(outputProd);
+  }
+  outputProd.stock = (Number(outputProd.stock) || 0) + order.qty_to_build;
+
+  // One serial per built unit, so the SN ledger matches the stock it protects.
+  const serials = [];
+  for (let i = 0; i < order.qty_to_build; i += 1) {
+    const sn = `SN-${order.sku}-${Date.now()}-${i + 1}`;
+    const rec = {
+      id: `sn-${Date.now()}-${i}`,
+      company_name: order.company_name || req.companyName,
+      serial_no: sn,
+      sku: order.sku,
+      product_name: outputProd.name,
+      status: 'IN_STOCK',
+      bin_code: order.target_bin || 'PB-A-1-01',
+      ref_doc: order.assembly_number,
+      created_at: order.completed_at
+    };
+    v2Serials.unshift(stampRow(rec, req));
+    serials.push(rec);
+  }
+  order.serials = serials.map((s) => s.serial_no);
+  order.serial_generated = serials[0]?.serial_no || null;
 
   // Receive finished goods: ASM_IN at the ACTUAL rolled-up unit cost (P2).
   const actualUnitCost = order.qty_to_build > 0
@@ -2564,7 +2915,7 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
     created_at: order.completed_at,
     created_by: order.created_by
   });
-  for (const m of movements) v2Movements.unshift(m);
+  for (const m of movements) v2Movements.unshift(stampRow(m, req));
 
   // Register serial number
   v2Serials.unshift({
@@ -2649,7 +3000,7 @@ app.post('/api/v2/assembly/debundle', (req, res) => {
       created_by: 'Assembly Tech'
     });
   });
-  for (const m of movements) v2Movements.unshift(m);
+  for (const m of movements) v2Movements.unshift(stampRow(m, req));
 
   res.json({
     success: true,
@@ -2660,15 +3011,34 @@ app.post('/api/v2/assembly/debundle', (req, res) => {
 });
 
 // --- MODULE 4: OUTBOUND / SALES & FULFILLMENT ENDPOINTS ---
-app.get('/api/v2/outbound/sales-orders', (req, res) => res.json(scopeCompany(v2SalesOrders, req)));
+app.get('/api/v2/outbound/sales-orders', (req, res) => res.json(liveCompany(v2SalesOrders, req)));
 
 app.post('/api/v2/outbound/sales-orders', (req, res) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) {
+    return res.status(400).json({ error: 'Sales order requires at least one item line', code: 'SO_NO_ITEMS' });
+  }
+  if (!b.client_name && !b.client && !b.customer_name) {
+    return res.status(400).json({ error: 'Sales order requires a client', code: 'SO_NO_CLIENT' });
+  }
+  const total = docTotal(items, (l) => numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.unit_price));
+  if (!(total > 0)) {
+    return res.status(400).json({ error: 'Sales order value is zero — set unit_price on the lines', code: 'SO_ZERO_VALUE' });
+  }
   const newSO = {
     id: `so-${Date.now()}`,
-    so_number: `SO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-    status: 'CONFIRMED',
+    so_number: b.so_number || `SO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    client_name: b.client_name || b.client || b.customer_name,
+    status: b.status || 'CONFIRMED',
     order_date: new Date().toISOString().substring(0, 10),
-    ...req.body
+    currency: b.currency || 'IDR',
+    ...b,
+    company_name: b.company_name || req.companyName,
+    items,
+    items_count: items.length,
+    total,
+    total_amount: total
   };
   v2SalesOrders.unshift(newSO);
   res.status(201).json(newSO);
@@ -2731,68 +3101,121 @@ app.post('/api/v2/outbound/pack-tasks', (req, res) => {
   res.status(201).json(newPack);
 });
 
-app.get('/api/v2/outbound/delivery-notes', (req, res) => res.json(scopeCompany(v2DeliveryNotes, req)));
+app.get('/api/v2/outbound/delivery-notes', (req, res) => res.json(liveCompany(v2DeliveryNotes, req)));
 
 app.post('/api/v2/outbound/delivery-notes', (req, res) => {
-  const { so_id, driver_name, vehicle_no, note } = req.body;
-  const so = v2SalesOrders.find(s => s.id === so_id);
+  const b = req.body || {};
+  // The SO is the only source of truth for client, lines and value. The old
+  // handler ignored the payload: three different requests all produced
+  // so_number SO-2026-0102 / client "Diskominfo DKI" / Rp 168.000.000 and an AR
+  // invoice with the same id as the SJ (QA simulasi B1 — Rp 504 jt fake AR).
+  const so = v2SalesOrders.find((s) =>
+    (b.so_id && s.id === b.so_id) || (b.so_number && s.so_number === b.so_number));
+  if (!so || !visibleTo(so, req)) {
+    return res.status(404).json({ error: 'Sales order not found for this tenant', code: 'SJ_NO_SO' });
+  }
+  if (['VOID', 'CANCELLED'].includes(String(so.status).toUpperCase())) {
+    return res.status(409).json({ error: `Sales order ${so.so_number} is ${so.status}`, code: 'SJ_SO_VOID' });
+  }
+  const existing = v2DeliveryNotes.find((d) => d.so_id === so.id && String(d.status).toUpperCase() !== 'VOID');
+  if (existing) {
+    return res.status(409).json({ error: `SO ${so.so_number} already shipped as ${existing.sj_number}`, code: 'SJ_DUPLICATE' });
+  }
+
+  const requestedLines = Array.isArray(b.items) && b.items.length ? b.items : (Array.isArray(so.items) ? so.items : []);
+  if (!requestedLines.length) {
+    return res.status(400).json({ error: 'Delivery note requires at least one item line', code: 'SJ_NO_ITEMS' });
+  }
+
+  const lines = [];
+  for (const l of requestedLines) {
+    const sku = l.sku || l.product_sku;
+    const prod = sku ? v2Products.find((p) => p.sku === sku && visibleTo(p, req)) : null;
+    if (!prod) {
+      return res.status(400).json({ error: `Item ${sku || l.name || '(no sku)'} does not exist in this tenant`, code: 'SJ_BAD_ITEM' });
+    }
+    const qty = lineQty(l);
+    if (qty <= 0) return res.status(400).json({ error: `qty for ${sku} must be greater than 0`, code: 'SJ_BAD_QTY' });
+    if (numOr0(prod.stock) < qty) {
+      return res.status(409).json({ error: `Insufficient stock for ${sku}: available ${numOr0(prod.stock)}, requested ${qty}`, code: 'SJ_INSUFFICIENT_STOCK' });
+    }
+    lines.push({
+      sku,
+      product_name: prod.name,
+      qty,
+      unit_price: linePrice(l) || numOr0(prod.unit_price),
+      unit_cost: numOr0(prod.cost_price),
+      prod
+    });
+  }
+
+  const total = lines.reduce((acc, l) => acc + l.qty * l.unit_price, 0) || numOr0(so.total) || numOr0(so.total_amount);
+  if (!(total > 0)) {
+    return res.status(400).json({ error: 'Delivery note value is zero — set unit_price on the SO lines', code: 'SJ_ZERO_VALUE' });
+  }
 
   const sj = {
     id: `sj-${Date.now()}`,
-    company_name: req.companyName,
+    company_name: so.company_name || req.companyName,
     sj_number: `SJ-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-    so_id: so_id,
-    so_number: so ? so.so_number : 'SO-2026-0102',
-    client_name: so ? so.client_name : 'Diskominfo DKI',
-    driver_name: driver_name || 'Joko Prabowo',
-    vehicle_no: vehicle_no || 'B 9281 KCA',
+    so_id: so.id,
+    so_number: so.so_number,
+    client_name: so.client_name || so.customer_name || '',
+    driver_name: b.driver_name || null,
+    vehicle_no: b.vehicle_no || null,
+    items: lines.map(({ sku, product_name, qty, unit_price, unit_cost }) => ({ sku, product_name, qty, unit_price, unit_cost })),
+    total,
     status: 'SHIPPED',
+    shipped_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
     delivered_at: null,
-    note: note || ''
+    note: b.note || ''
   };
   v2DeliveryNotes.unshift(sj);
 
-  // Update SO status
-  if (so) so.status = 'SHIPPED';
-
-  // Execute Goods Issue GI (-) on stock ledger — one movement + balance
-  // decrement PER SO line (multi-line outbound, P1).
-  const giLines = (Array.isArray(so?.items) && so.items.length) ? so.items : [{ name: 'Lenovo ThinkPad E14 Gen 5', qty: 1 }];
-  const giStamp = new Date().toISOString().replace('T', ' ').substring(0, 16);
-  const giMovements = [];
-  for (const ln of giLines) {
-    const qty = Number(ln.qty || 1);
-    const prod = v2Products.find(p => (ln.sku && p.sku === ln.sku) || (ln.name && p.name === ln.name));
-    giMovements.push({
-      id: `mov-${Date.now()}-${giMovements.length}`,
-      company_name: req.companyName,
-      movement_type: 'GI',
-      product_name: ln.name || prod?.name || 'Lenovo ThinkPad E14 Gen 5',
-      sku: ln.sku || prod?.sku || undefined,
-      qty: -qty,
-      bin_code: 'PB-A-1-01',
+  // Goods issue per line — the only place that may reduce stock for outbound.
+  const movements = [];
+  for (const l of lines) {
+    const out = applyStockMovement({
+      req,
+      sku: l.sku,
+      qty: l.qty,
+      direction: 'OUT',
+      type: 'GI',
       ref_doc: sj.sj_number,
-      unit_cost: Number(prod?.cost_price) || 0,
-      created_at: giStamp,
+      bin_code: l.prod.bin_code,
+      unit_cost: l.unit_cost,
       created_by: 'Outbound Admin'
     });
-    if (prod) prod.stock = Math.max(0, (Number(prod.stock) || 0) - qty);
+    if (out.error) {
+      // Roll back the note: a partially shipped order is worse than a failure.
+      const idx = v2DeliveryNotes.findIndex((d) => d.id === sj.id);
+      if (idx !== -1) v2DeliveryNotes.splice(idx, 1);
+      return res.status(out.error.status).json(out.error.body);
+    }
+    movements.push(out.movement);
   }
-  for (const m of giMovements) v2Movements.unshift(m);
 
-  // Create AR Invoice in Finance
+  so.status = 'SHIPPED';
+  so.shipped_at = sj.shipped_at;
+
+  // AR invoice derives from this delivery note only.
   const arInv = {
-    id: `ar-${Date.now()}`,
+    id: `ar-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    company_name: sj.company_name,
     inv_no: `INV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     client: sj.client_name,
+    so_number: so.so_number,
+    sj_number: sj.sj_number,
+    issue_date: new Date().toISOString().substring(0, 10),
     due_date: new Date(Date.now() + 30 * 86400000).toISOString().substring(0, 10),
-    amount: so ? so.total : 168000000,
+    amount: total,
+    balance: total,
     status: 'unpaid',
-    term: 'NET 30'
+    term: so.payment_terms || 'NET 30'
   };
   v2ArInvoices.unshift(arInv);
 
-  res.status(201).json({ success: true, delivery_note: sj, movements: giMovements, invoice: arInv });
+  return res.status(201).json({ success: true, delivery_note: sj, movements, invoice: arInv });
 });
 
 // --- MODULE 2: FINANCE & COSTING ENDPOINTS ---
@@ -2813,7 +3236,7 @@ app.get('/api/v2/finance/cogs', (req, res) => {
   }));
 });
 
-app.get('/api/v2/finance/ap-bills', (req, res) => res.json(scopeCompany(v2ApBills, req)));
+app.get('/api/v2/finance/ap-bills', (req, res) => res.json(liveCompany(v2ApBills, req)));
 
 app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
   const bill = v2ApBills.find(b => b.id === req.params.id || b.bill_no === req.params.id);
@@ -2837,7 +3260,7 @@ app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
   res.json({ success: true, message: `Payment completed for ${bill.bill_no}`, bill, payment: payRecord });
 });
 
-app.get('/api/v2/finance/ar-invoices', (req, res) => res.json(scopeCompany(v2ArInvoices, req)));
+app.get('/api/v2/finance/ar-invoices', (req, res) => res.json(liveCompany(v2ArInvoices, req)));
 
 app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
   const inv = v2ArInvoices.find(i => i.id === req.params.id || i.inv_no === req.params.id);
@@ -2912,34 +3335,78 @@ registerCollectionCrud({ route: '/api/v2/outbound/sales-orders', arr: v2SalesOrd
 registerCollectionCrud({ route: '/api/v2/outbound/pick-tasks', arr: v2PickTasks, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/outbound/pack-tasks', arr: v2PackTasks, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/outbound/delivery-notes', arr: v2DeliveryNotes, idKeys: ['id'] });
+// Finance documents need a real delete: the generic DELETE only voids, which
+// left the QA tenant holding Rp 504 jt of AR invoices that never existed and no
+// way to remove them from the API (QA simulasi §6).
+function audit(req, action, entity, meta) {
+  v2AuditTrail.unshift({
+    id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    company_name: req.companyName || null,
+    actor: req.user?.email || 'unknown',
+    action,
+    entity,
+    meta,
+    at: new Date().toISOString()
+  });
+}
+
+function hardDeleteFactory(arr, keyFields, entity, guardPaid) {
+  return (req, res) => {
+    const idx = arr.findIndex((x) => keyFields.some((k) => x[k] === req.params.id));
+    if (idx === -1) return res.status(404).json({ error: `${entity} not found` });
+    const row = arr[idx];
+    if (!visibleTo(row, req)) return res.status(404).json({ error: `${entity} not found` });
+    if (guardPaid && String(row.status).toLowerCase() === 'paid' && String(req.query.force || '') !== 'true') {
+      return res.status(409).json({ error: `${entity} is already paid — pass ?force=true to delete with an audit entry`, code: 'DOC_PAID' });
+    }
+    arr.splice(idx, 1);
+    audit(req, 'DELETE', entity, { id: row.id, number: row.inv_no || row.bill_no, amount: row.amount, ref: row.sj_number || row.po_number });
+    return res.json({ deleted: true, entity, row });
+  };
+}
+
+app.delete('/api/v2/finance/ar-invoices/:id', hardDeleteFactory(v2ArInvoices, ['id', 'inv_no'], 'AR invoice', true));
+app.delete('/api/v2/finance/ap-bills/:id', hardDeleteFactory(v2ApBills, ['id', 'bill_no'], 'AP bill', true));
+app.get('/api/v2/finance/audit-trail', (req, res) => res.json(scopeCompany(v2AuditTrail, req).slice(0, 200)));
+
 registerCollectionCrud({ route: '/api/v2/finance/ap-bills', arr: v2ApBills, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/finance/ar-invoices', arr: v2ArInvoices, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/finance/payments', arr: v2Payments, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2WarrantyTickets, idKeys: ['id'] });
 
 app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
-  const totalValuation = calculateTotalValuation(scopeCompany(v2Products, req));
-  const totalSales = scopeCompany(v2SalesOrders, req).reduce((sum, s) => sum + (s.total || 0), 0);
+  const products = scopeCompany(v2Products, req);
+  const sales = liveCompany(v2SalesOrders, req);
+  const po = liveCompany(v2PurchaseOrders, req);
+  const totalValuation = calculateTotalValuation(products);
+  const totalSales = sales.reduce((sum, s) => sum + (numOr0(s.total ?? s.total_amount)), 0);
+  // COGS from the ledger, same basis as /managerial/pnl.
+  const totalCogs = liveCompany(v2Movements, req)
+    .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
+    .reduce((sum, m) => sum + (Math.abs(numOr0(m.qty)) * numOr0(m.unit_cost)), 0);
+  // gross_margin_pct used to be the literal 15.0 — the QA round flagged it as a
+  // hardcoded KPI (it made valuation and margin disagree inside one page).
+  const grossMarginPct = totalSales > 0 ? Number((((totalSales - totalCogs) / totalSales) * 100).toFixed(2)) : 0;
   res.json({
     currency: 'IDR',
     total_warehouse_valuation: totalValuation,
     total_sales_revenue: totalSales,
     idle_capital: 0,
-    gross_margin_pct: totalSales > 0 ? 15.0 : 0,
-    total_skus: scopeCompany(v2Products, req).length,
-    active_sales_orders: scopeCompany(v2SalesOrders, req).length,
-    active_purchase_orders: scopeCompany(v2PurchaseOrders, req).length
+    gross_margin_pct: grossMarginPct,
+    total_skus: products.length,
+    active_sales_orders: sales.length,
+    active_purchase_orders: po.length
   });
 });
 
 app.get('/api/v2/managerial/worker-performance', (req, res) => res.json(scopeCompany(v2WorkerActivities, req)));
 
 app.get('/api/v2/managerial/pnl', (req, res) => {
-  const totalSales = scopeCompany(v2SalesOrders, req).reduce((sum, s) => sum + (s.total || 0), 0);
+  const totalSales = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,
   // bukan persentase tetap 80% (P4).
-  const totalCogs = scopeCompany(v2Movements, req)
-    .filter(m => m.movement_type === 'GI')
+  const totalCogs = liveCompany(v2Movements, req)
+    .filter(m => String(m.movement_type).toUpperCase() === 'GI')
     .reduce((sum, m) => sum + (Math.abs(Number(m.qty) || 0) * (Number(m.unit_cost) || 0)), 0);
   const grossProfit = totalSales - totalCogs;
   res.json({
