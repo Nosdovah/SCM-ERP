@@ -2712,7 +2712,7 @@ app.post('/api/v2/scm/rtv/:id/ship', (req, res) => {
   // Post RTV_OUT AND apply it to the stock balance (golden rule — P1).
   const itemName = rtv.item_name || rtv.product_name;
   const qty = Number(rtv.qty || 1);
-  const prod = v2Products.find(p => (rtv.product_sku && p.sku === rtv.product_sku) || p.name === itemName);
+  const prod = v2Products.find(p => visibleTo(p, req) && ((rtv.product_sku && p.sku === rtv.product_sku) || p.name === itemName));
   const unitCost = Number(rtv.unit_cost) || Number(prod?.cost_price) || 0;
   const mov = {
     id: `mov-${Date.now()}`,
@@ -2777,7 +2777,7 @@ app.post('/api/v2/assembly/orders', (req, res) => {
   // turned "build 2" into "build 1" (QA simulasi B6).
   const qty = Number(req.body.qty_to_build ?? req.body.qty ?? 1) || 0;
   if (!(qty > 0)) return res.status(400).json({ error: 'qty_to_build must be greater than 0', code: 'ASM_BAD_QTY' });
-  const bom = findBOM(req.body.target_sku) || v2BOMs[0];
+  const bom = findBOM(req.body.target_sku, req);
   if (!bom) return res.status(400).json({ error: 'No BOM recipe defined. Create one first.' });
   const outputSku = bom.output_sku || bom.target_sku;
   const outputProduct = v2Products.find(p => p.sku === outputSku);
@@ -2834,10 +2834,10 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
   const movements = [];
 
   // Consume components: ASM_OUT journal PER component + balance deduction (P2).
-  const bom = findBOM(order.sku) || v2BOMs[0];
+  const bom = findBOM(order.sku, req);
   (bom?.components || []).forEach((comp, i) => {
     const compSku = comp.component_sku || comp.sku;
-    const compProd = v2Products.find(p => p.sku === compSku);
+    const compProd = v2Products.find(p => p.sku === compSku && visibleTo(p, req));
     const used = (Number(comp.qty) || 0) * order.qty_to_build;
     if (compProd) compProd.stock = Math.max(0, (Number(compProd.stock) || 0) - used);
     movements.push({
@@ -2856,7 +2856,7 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
 
   // The finished good must exist as a product, otherwise the ASM_IN cannot be
   // booked and Serial Traceability stays empty forever (QA simulasi B6).
-  let outputProd = v2Products.find(p => p.sku === order.sku);
+  let outputProd = v2Products.find(p => p.sku === order.sku && visibleTo(p, req));
   const unitHPP = order.qty_to_build > 0 ? (numOr0(order.total_cost) / order.qty_to_build) : 0;
   if (!outputProd) {
     outputProd = {
@@ -2935,7 +2935,7 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
 
 app.post('/api/v2/assembly/simulate', (req, res) => {
   const qty = Number(req.body.qty) || 1;
-  const bom = findBOM(req.body.target_sku) || v2BOMs[0];
+  const bom = findBOM(req.body.target_sku, req);
   const results = (bom?.components || []).map(c => {
     const sku = c.component_sku || c.sku;
     const prod = v2Products.find(p => p.sku === sku);
@@ -2982,7 +2982,7 @@ app.post('/api/v2/assembly/debundle', (req, res) => {
   });
 
   // Restore components WITH an ASM_IN journal per part (P2).
-  const bom = findBOM(prebuilt_sku) || v2BOMs[0];
+  const bom = findBOM(prebuilt_sku, req);
   (bom?.components || []).forEach((comp, i) => {
     const compSku = comp.component_sku || comp.sku;
     const part = v2Products.find(p => p.sku === compSku);
@@ -3374,19 +3374,24 @@ registerCollectionCrud({ route: '/api/v2/finance/ar-invoices', arr: v2ArInvoices
 registerCollectionCrud({ route: '/api/v2/finance/payments', arr: v2Payments, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2WarrantyTickets, idKeys: ['id'] });
 
-app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
-  const products = scopeCompany(v2Products, req);
-  const sales = liveCompany(v2SalesOrders, req);
-  const po = liveCompany(v2PurchaseOrders, req);
-  const totalValuation = calculateTotalValuation(products);
-  const totalSales = sales.reduce((sum, s) => sum + (numOr0(s.total ?? s.total_amount)), 0);
-  // COGS from the ledger, same basis as /managerial/pnl.
-  const totalCogs = liveCompany(v2Movements, req)
+// One P&L basis for every endpoint that reports revenue/profit, so the
+// dashboard and /managerial/pnl can never disagree (QA simulasi: 29,17% vs 23%).
+function pnlSnapshot(req) {
+  const revenue = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
+  const cogs = liveCompany(v2Movements, req)
     .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
     .reduce((sum, m) => sum + (Math.abs(numOr0(m.qty)) * numOr0(m.unit_cost)), 0);
-  // gross_margin_pct used to be the literal 15.0 — the QA round flagged it as a
-  // hardcoded KPI (it made valuation and margin disagree inside one page).
-  const grossMarginPct = totalSales > 0 ? Number((((totalSales - totalCogs) / totalSales) * 100).toFixed(2)) : 0;
+  const grossProfit = revenue - cogs;
+  const marginPct = revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0;
+  return { revenue, cogs, grossProfit, marginPct };
+}
+
+app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
+  const products = scopeCompany(v2Products, req);
+  const po = liveCompany(v2PurchaseOrders, req);
+  const sales = liveCompany(v2SalesOrders, req);
+  const totalValuation = calculateTotalValuation(products);
+  const { revenue: totalSales, marginPct: grossMarginPct } = pnlSnapshot(req);
   res.json({
     currency: 'IDR',
     total_warehouse_valuation: totalValuation,
@@ -3402,19 +3407,16 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
 app.get('/api/v2/managerial/worker-performance', (req, res) => res.json(scopeCompany(v2WorkerActivities, req)));
 
 app.get('/api/v2/managerial/pnl', (req, res) => {
-  const totalSales = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,
-  // bukan persentase tetap 80% (P4).
-  const totalCogs = liveCompany(v2Movements, req)
-    .filter(m => String(m.movement_type).toUpperCase() === 'GI')
-    .reduce((sum, m) => sum + (Math.abs(Number(m.qty) || 0) * (Number(m.unit_cost) || 0)), 0);
-  const grossProfit = totalSales - totalCogs;
+  // bukan persentase tetap 80% (P4). Basis yang sama dipakai executive-dashboard.
+  const { revenue, cogs, grossProfit, marginPct } = pnlSnapshot(req);
   res.json({
     period: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
     currency: 'IDR',
-    gross_revenue: totalSales,
-    cogs: totalCogs,
+    gross_revenue: revenue,
+    cogs,
     gross_profit: grossProfit,
+    gross_margin_pct: marginPct,
     operating_expenses: 0,
     warranty_service_deduction: 0,
     net_operating_profit: grossProfit
