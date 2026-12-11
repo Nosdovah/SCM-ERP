@@ -3166,25 +3166,86 @@ app.patch('/api/v2/outbound/sales-orders/:id/status', (req, res) => {
 app.get('/api/v2/outbound/pick-tasks', (req, res) => res.json(scopeCompany(v2PickTasks, req)));
 
 app.post('/api/v2/outbound/pick-tasks', (req, res) => {
+  const b = req.body || {};
+  const sku = String(b.product_sku || b.sku || '').trim();
+  const qty = Number(b.qty) || 0;
+  if (!sku) return res.status(400).json({ error: 'product_sku is required', code: 'PICK_NO_SKU' });
+  if (!(qty > 0)) return res.status(400).json({ error: 'qty must be greater than 0', code: 'PICK_BAD_QTY' });
+
+  const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+  if (!prod) return res.status(404).json({ error: `SKU ${sku} not found for this tenant`, code: 'PICK_SKU_NOT_FOUND' });
+  const stock = numOr0(prod.stock);
+  // A pick instruction the shelf cannot satisfy is a data error, not a task.
+  if (qty > stock) {
+    return res.status(409).json({
+      error: `Insufficient stock for ${sku}: available ${stock}, requested ${qty}`,
+      code: 'PICK_INSUFFICIENT_STOCK',
+      available: stock
+    });
+  }
+
+  const soRef = String(b.so_number || b.order_id || '').trim();
+  const so = soRef
+    ? v2SalesOrders.find((x) => (x.so_number === soRef || x.id === soRef) && visibleTo(x, req))
+    : null;
+  if (soRef && !so) return res.status(404).json({ error: `Sales order ${soRef} not found`, code: 'PICK_SO_NOT_FOUND' });
+
+  const operator = String(b.picked_by || '').trim() || req.user?.name || req.user?.email || null;
+
   const pickTask = {
-    id: `pick-${Date.now()}`,
+    id: `pick-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     company_name: req.companyName,
     pick_number: `PICK-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    // A task is born IN_PROGRESS; only /complete can close it.
     status: 'IN_PROGRESS',
-    order_id: req.body.order_id || '',
-    product_sku: req.body.product_sku || '',
-    product_name: req.body.product_name || '',
-    qty: Number(req.body.qty) || 0,
-    picked_qty: Number(req.body.picked_qty) || 0,
-    // Without picked_by the productivity KPI has nobody to attribute the task to.
-    picked_by: req.body.picked_by || req.user?.name || req.user?.email || null,
-    status: req.body.status || 'IN_PROGRESS',
-    bin_code: req.body.bin_code || '',
+    so_number: so?.so_number || (soRef || null),
+    so_id: so?.id || null,
+    order_id: so?.so_number || soRef || '',
+    product_sku: sku,
+    product_name: prod.name,
+    qty,
+    picked_qty: 0,
+    picked_by: operator,
+    bin_code: b.bin_code || prod.bin_code || 'PB-A-1-01',
+    note: b.note || '',
     created_at: new Date().toISOString(),
-    completed_at: req.body.completed_at || null
+    completed_at: null
   };
-  v2PickTasks.unshift(pickTask);
+  v2PickTasks.unshift(stampRow(pickTask, req));
   res.status(201).json({ success: true, pick_task: pickTask });
+});
+
+// Closing a pick task is what feeds Picking/Packing Productivity: it records who
+// picked, how many units actually came off the shelf and when.
+app.post('/api/v2/outbound/pick-tasks/:id/complete', (req, res) => {
+  const task = v2PickTasks.find((t) => (t.id === req.params.id || t.pick_number === req.params.id) && visibleTo(t, req));
+  if (!task) return res.status(404).json({ error: 'Pick task not found', code: 'PICK_NOT_FOUND' });
+  if (String(task.status || '').toUpperCase() === 'COMPLETED') {
+    return res.status(409).json({ error: `${task.pick_number} is already completed`, code: 'PICK_ALREADY_COMPLETED' });
+  }
+  const qty = numOr0(task.qty);
+  const picked = req.body?.picked_qty === undefined || req.body?.picked_qty === ''
+    ? qty
+    : Number(req.body.picked_qty);
+  if (!(picked > 0) || picked > qty) {
+    return res.status(400).json({
+      error: `picked_qty must be between 1 and ${qty}`,
+      code: 'PICK_BAD_QTY',
+      qty
+    });
+  }
+  const operator = String(req.body?.picked_by || task.picked_by || '').trim() || req.user?.name || req.user?.email;
+  if (!operator) {
+    return res.status(400).json({ error: 'Operator (picked_by) is required to complete a pick task', code: 'PICK_NO_OPERATOR' });
+  }
+
+  task.status = 'COMPLETED';
+  task.picked_qty = picked;
+  task.picked_by = operator;
+  task.completed_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
+  task.updated_at = new Date().toISOString();
+  audit(req, 'COMPLETE', 'pick_task', { pick_number: task.pick_number, picked_qty: picked, picked_by: operator });
+  res.json({ success: true, pick_task: task });
 });
 
 app.post('/api/v2/outbound/pick-tasks/wave', (req, res) => {
