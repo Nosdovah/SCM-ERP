@@ -125,9 +125,11 @@ export const apiService = {
     createRequisition: (data) => fetchJson('/v2/scm/requisitions', { method: 'POST', body: JSON.stringify(data) }),
     convertRequisition: (id) => fetchJson(`/v2/scm/requisitions/${id}/convert`, { method: 'POST' }),
     getGoodsReceipts: () => fetchJson('/v2/scm/goods-receipts'),
-    createGoodsReceipt: (data) => fetchJson('/v2/scm/goods-receipts', { method: 'POST', body: JSON.stringify(data) }),
+    // Strict: a document that fails to save must say why (QA F3 — the receiving
+    // form returned null on 400 and the UI silently did nothing).
+    createGoodsReceipt: (data) => fetchJsonStrict('/v2/scm/goods-receipts', { method: 'POST', body: JSON.stringify(data) }),
     getQCInspections: () => fetchJson('/v2/scm/qc-inspections'),
-    qcAction: (id, data) => fetchJson(`/v2/scm/qc-inspections/${id}/action`, { method: 'POST', body: JSON.stringify(data) }),
+    qcAction: (id, data) => fetchJsonStrict(`/v2/scm/qc-inspections/${encodeURIComponent(id)}/action`, { method: 'POST', body: JSON.stringify(data) }),
     getRTV: () => fetchJson('/v2/scm/rtv'),
     createRTV: (data) => fetchJson('/v2/scm/rtv', { method: 'POST', body: JSON.stringify(data) }),
     shipRTV: (id) => fetchJson(`/v2/scm/rtv/${id}/ship`, { method: 'POST' }),

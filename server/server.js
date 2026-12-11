@@ -2417,11 +2417,15 @@ app.post('/api/v2/scm/goods-receipts', (req, res) => {
   if (!items.length) {
     return res.status(400).json({ error: 'Goods receipt requires at least one item line', code: 'GRN_NO_ITEMS' });
   }
-  if (!poNumber) {
-    return res.status(400).json({ error: 'Goods receipt requires a purchase order reference', code: 'GRN_NO_PO' });
+  // The receiving form treats the PO reference as optional, so a GRN without a
+  // PO is legitimate — but then the supplier is mandatory, and an explicitly
+  // supplied PO number that does not exist is still an error (QA F3: the form
+  // posted nothing and showed no message).
+  if (!poNumber && !b.supplier_name) {
+    return res.status(400).json({ error: 'Goods receipt needs a purchase order reference or a supplier', code: 'GRN_NO_PO' });
   }
-  const po = v2PurchaseOrders.find((p) => p.id === poNumber || p.po_number === poNumber);
-  if (!po && !b.allow_without_po) {
+  const po = poNumber ? v2PurchaseOrders.find((p) => p.id === poNumber || p.po_number === poNumber) : null;
+  if (poNumber && !po && !b.allow_without_po) {
     return res.status(404).json({ error: `Purchase order ${poNumber} not found`, code: 'GRN_PO_NOT_FOUND' });
   }
   for (const l of items) {
@@ -2548,6 +2552,11 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
     inspection.inspected_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
     inspection.inspected_by = req.user?.email || 'QC Inspector';
     inspection.note = note || 'Lolos inspeksi segel dan boot test';
+    // QA inspects "accepted 20 / rejected 2" per GRN; recording both keeps the
+    // reject-rate KPI computable from real quantities, not from a status guess.
+    if (req.body?.pass_qty !== undefined) inspection.pass_qty = Number(req.body.pass_qty) || 0;
+    if (req.body?.reject_qty !== undefined) inspection.reject_qty = Number(req.body.reject_qty) || 0;
+    if (req.body?.serials && Array.isArray(req.body.serials)) inspection.serials = req.body.serials;
     targetGR.status = 'QC_RELEASED';
     targetGR.released_at = inspection.inspected_at;
 
@@ -2628,6 +2637,8 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
     qc.inspected_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
     qc.inspected_by = req.user?.email || 'QC Inspector';
     qc.note = note || 'Ditolak saat inspeksi';
+    if (req.body?.reject_qty !== undefined) qc.reject_qty = Number(req.body.reject_qty) || 0;
+    if (req.body?.pass_qty !== undefined) qc.pass_qty = Number(req.body.pass_qty) || 0;
   }
   if (targetGR) targetGR.status = 'QC_REJECTED';
   res.json({ success: true, status: 'REJECTED', message: 'Item rejected and quarantined for vendor return.' });
@@ -3332,6 +3343,54 @@ app.get('/api/v2/finance/exchange-rates', (_req, res) => {
 // --- MODULE 6: MANAGERIAL, BILLING & WORKER ANALYTICS ENDPOINTS ---
 // --- Generic CRUD surface: every module/feature gets UPDATE + DELETE ---------
 // (create + read already exist per collection). Identity keys can't be spoofed.
+// Product delete must also clean what points at the SKU: vendor quotes for a
+// removed product kept inflating "quote savings" with SKUs nobody can buy
+// (QA F4), and operational thresholds survived their product (QA F5 leftovers).
+app.delete('/api/v2/master/products/:id', (req, res) => {
+  const idx = v2Products.findIndex((p) => String(p.id) === String(req.params.id) || String(p.sku) === String(req.params.id));
+  if (idx === -1) return res.status(404).json({ error: 'Product not found' });
+  const row = v2Products[idx];
+  if (!visibleTo(row, req)) return res.status(404).json({ error: 'Product not found' });
+
+  const sku = String(row.sku || '');
+  const quotesBefore = v2VendorPrices.length;
+  for (let i = v2VendorPrices.length - 1; i >= 0; i -= 1) {
+    const q = v2VendorPrices[i];
+    if (String(q.sku || '') === sku && (!q.company_name || q.company_name === row.company_name)) v2VendorPrices.splice(i, 1);
+  }
+  for (let i = v2ProductOperational.length - 1; i >= 0; i -= 1) {
+    const o = v2ProductOperational[i];
+    if (String(o.sku || '') === sku && (!o.company_name || o.company_name === row.company_name)) v2ProductOperational.splice(i, 1);
+  }
+  v2Products.splice(idx, 1);
+  audit(req, 'DELETE', 'product', { sku, id: row.id, quotes_removed: quotesBefore - v2VendorPrices.length });
+  res.json({ deleted: true, product: row, quotes_removed: quotesBefore - v2VendorPrices.length });
+});
+
+// Sales orders follow the same rule as the other documents: DELETE voids and
+// keeps the row (the KPI filter already ignores VOID); ?hard=true removes it
+// with an audit entry. Previously SO was erased while PO/GRN/SJ were voided
+// (QA F7, inconsistent delete semantics).
+app.delete('/api/v2/outbound/sales-orders/:id', (req, res) => {
+  const idx = v2SalesOrders.findIndex((s) => String(s.id) === String(req.params.id) || String(s.so_number) === String(req.params.id));
+  if (idx === -1) return res.status(404).json({ error: 'Sales order not found' });
+  const row = v2SalesOrders[idx];
+  if (!visibleTo(row, req)) return res.status(404).json({ error: 'Sales order not found' });
+  const shipped = v2DeliveryNotes.some((d) => (d.so_id === row.id || d.so_number === row.so_number) && String(d.status).toUpperCase() !== 'VOID');
+  if (shipped) {
+    return res.status(409).json({ error: `Sales order ${row.so_number} already has a delivery note — void the SJ first`, code: 'SO_ALREADY_SHIPPED' });
+  }
+  const hard = String(req.query.hard || '').toLowerCase() === 'true';
+  if (hard) {
+    v2SalesOrders.splice(idx, 1);
+    audit(req, 'DELETE_HARD', 'sales_order', { so_number: row.so_number, total: row.total });
+    return res.json({ deleted: true, hard: true, sales_order: row });
+  }
+  Object.assign(row, { status: 'VOID', voided_at: new Date().toISOString() });
+  audit(req, 'VOID', 'sales_order', { so_number: row.so_number, total: row.total });
+  res.json({ ...row, voided: true });
+});
+
 registerCollectionCrud({ route: '/api/v2/master/products', arr: v2Products, idKeys: ['id', 'sku'], editable: false });
 registerCollectionCrud({ route: '/api/v2/master/bins', arr: v2Bins, idKeys: ['id', 'code'] });
 registerCollectionCrud({ route: '/api/v2/master/warehouses', arr: v2Warehouses, idKeys: ['id', 'code'] });
@@ -3391,13 +3450,26 @@ registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2Warra
 // One P&L basis for every endpoint that reports revenue/profit, so the
 // dashboard and /managerial/pnl can never disagree (QA simulasi: 29,17% vs 23%).
 function pnlSnapshot(req) {
-  const revenue = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
+  // Revenue is recognised when goods leave the warehouse, not when the order is
+  // confirmed: an SO alone gave gross_profit = revenue and a 100% margin, i.e.
+  // profit booked before shipping, invoicing, and COGS (QA F1).
+  const shipped = liveCompany(v2DeliveryNotes, req)
+    .filter((d) => ['SHIPPED', 'DELIVERED'].includes(String(d.status || '').toUpperCase()))
+    .reduce((sum, d) => sum + numOr0(d.total ?? d.total_amount), 0);
+  const invoiced = liveCompany(v2ArInvoices, req)
+    .reduce((sum, a) => sum + numOr0(a.amount ?? a.total), 0);
+  // Prefer what was actually shipped; AR coverage is reported separately.
+  const revenue = shipped > 0 ? shipped : invoiced;
   const cogs = liveCompany(v2Movements, req)
     .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
     .reduce((sum, m) => sum + (Math.abs(numOr0(m.qty)) * numOr0(m.unit_cost)), 0);
+  // Orders confirmed but never shipped are not revenue — surface them so the
+  // dashboard can say "Rp X belum diakui" instead of hiding them.
+  const confirmed = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
+  const unbilled = Math.max(0, confirmed - revenue);
   const grossProfit = revenue - cogs;
-  const marginPct = revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : 0;
-  return { revenue, cogs, grossProfit, marginPct };
+  const marginPct = revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : null;
+  return { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis: shipped > 0 ? 'delivery_notes' : (invoiced > 0 ? 'ar_invoices' : 'none') };
 }
 
 app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
@@ -3405,13 +3477,16 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
   const po = liveCompany(v2PurchaseOrders, req);
   const sales = liveCompany(v2SalesOrders, req);
   const totalValuation = calculateTotalValuation(products);
-  const { revenue: totalSales, marginPct: grossMarginPct } = pnlSnapshot(req);
+  const pnl = pnlSnapshot(req);
+  const { revenue: totalSales, marginPct: grossMarginPct, unbilled } = pnl;
   res.json({
     currency: 'IDR',
     total_warehouse_valuation: totalValuation,
     total_sales_revenue: totalSales,
     idle_capital: 0,
     gross_margin_pct: grossMarginPct,
+    revenue_basis: pnl.revenueBasis,
+    unbilled_revenue: unbilled,
     total_skus: products.length,
     active_sales_orders: sales.length,
     active_purchase_orders: po.length
@@ -3423,7 +3498,7 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => res.json(scopeCom
 app.get('/api/v2/managerial/pnl', (req, res) => {
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,
   // bukan persentase tetap 80% (P4). Basis yang sama dipakai executive-dashboard.
-  const { revenue, cogs, grossProfit, marginPct } = pnlSnapshot(req);
+  const { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis } = pnlSnapshot(req);
   res.json({
     period: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
     currency: 'IDR',
@@ -3431,6 +3506,8 @@ app.get('/api/v2/managerial/pnl', (req, res) => {
     cogs,
     gross_profit: grossProfit,
     gross_margin_pct: marginPct,
+    revenue_basis: revenueBasis,
+    unbilled_revenue: unbilled,
     operating_expenses: 0,
     warranty_service_deduction: 0,
     net_operating_profit: grossProfit
@@ -3645,6 +3722,9 @@ if (!process.env.VERCEL && fs.existsSync(distDir)) {
   app.use(express.static(distDir, { index: false, maxAge: '1h' }));
   app.get(/^\/(?!api\/|uploads\/).*/, (req, res, next) => {
     if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+    // index.html must never be cached: it points at the hashed bundle, and a
+    // cached shell kept serving the previous build after a deploy.
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     return res.sendFile(path.join(distDir, 'index.html'));
   });
 }

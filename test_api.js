@@ -109,6 +109,8 @@ async function expectStatus(path, expected, opts = {}) {
   }
 }
 
+const num0 = (v) => Number(v) || 0;
+
 const listOf = (payload) => {
   if (Array.isArray(payload)) return payload;
   if (!payload || typeof payload !== 'object') return [];
@@ -414,6 +416,83 @@ async function runSuite() {
       if (!c.component_sku && !c.sku) throw new Error('component rows missing sku');
       if (!('qty' in c) || !('scrap_pct' in c)) throw new Error('component rows missing qty/scrap_pct');
       if (!('labor_cost' in b) || !('overhead_cost' in b)) throw new Error('BOM missing labor_cost/overhead_cost');
+    });
+
+    // --- QA simulasi Run 2 (F1..F8) ------------------------------------------
+    await test('Revenue is recognised at shipment, not at sales order (F1)', async () => {
+      const before = num0((await request('/v2/managerial/pnl')).gross_revenue);
+      const prod = listOf(await request('/v2/master/products')).find((p) => Number(p.unit_price) > 0);
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST',
+        body: JSON.stringify({ client_name: 'QA REVENUE CLIENT', items: [{ sku: prod.sku, qty: 1, unit_price: Number(prod.unit_price) }] })
+      });
+      const afterSo = await request('/v2/managerial/pnl');
+      if (num0(afterSo.gross_revenue) !== before) throw new Error('a confirmed SO was booked as revenue before shipping');
+      if (so.total > 0 && num0(afterSo.unbilled_revenue) <= 0) throw new Error('unbilled revenue is not reported');
+
+      await request('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify({ so_number: so.so_number }) });
+      const afterSj = await request('/v2/managerial/pnl');
+      if (num0(afterSj.gross_revenue) !== before + Number(so.total)) {
+        throw new Error(`revenue after delivery ${afterSj.gross_revenue}, expected ${before + Number(so.total)}`);
+      }
+      if (afterSj.revenue_basis !== 'delivery_notes') throw new Error(`revenue_basis=${afterSj.revenue_basis}`);
+      if (num0(afterSj.cogs) <= 0) throw new Error('COGS still zero after a goods issue');
+      if (Number(afterSj.gross_margin_pct) >= 100) throw new Error('margin 100% — COGS not deducted');
+    });
+
+    await test('QC action records pass/reject quantities and a timestamp (F2)', async () => {
+      const prod = listOf(await request('/v2/master/products')).find((p) => Number(p.cost_price) > 0);
+      const po = await request('/v2/scm/purchase-orders', {
+        method: 'POST',
+        body: JSON.stringify({ supplier_name: 'QA QC QTY', items: [{ sku: prod.sku, qty: 10, unit_price: Number(prod.cost_price) }] })
+      });
+      const grn = await request('/v2/scm/goods-receipts', {
+        method: 'POST', body: JSON.stringify({ po_number: po.po_number, items: [{ sku: prod.sku, qty: 10 }] })
+      });
+      await request(`/v2/scm/qc-inspections/${grn.gr_number}/action`, {
+        method: 'POST', body: JSON.stringify({ action: 'PASS', pass_qty: 8, reject_qty: 2, note: 'QA partial' })
+      });
+      const insp = listOf(await request('/v2/scm/qc-inspections')).find((q) => q.gr_number === grn.gr_number);
+      if (!insp?.inspected_at) throw new Error('inspected_at was not stamped');
+      if (Number(insp.pass_qty) !== 8 || Number(insp.reject_qty) !== 2) throw new Error('pass/reject quantities not stored');
+      if (String(insp.result).toUpperCase() !== 'PASS') throw new Error('result not stored');
+    });
+
+    await test('Deleting a product removes its vendor quotes (F4)', async () => {
+      const sku = `QA-ORPHAN-${Date.now()}`;
+      await request('/v2/master/products', {
+        method: 'POST', body: JSON.stringify({ sku, name: sku, uom: 'UNIT', category: 'COMPONENT', item_type: 'COMPONENT', cost_price: 1000, unit_price: 2000, stock: 1 })
+      });
+      await request('/v2/scm/vendor-prices', {
+        method: 'POST', body: JSON.stringify({ supplier_name: 'QA QUOTE SUPPLIER', sku, price: 1500 })
+      });
+      const before = listOf(await request('/v2/scm/vendor-prices')).filter((q) => q.sku === sku).length;
+      if (before !== 1) throw new Error('quote fixture was not created');
+      const del = await request(`/v2/master/products/${sku}`, { method: 'DELETE' });
+      if (!del?.deleted) throw new Error('product delete did not report success');
+      const after = listOf(await request('/v2/scm/vendor-prices')).filter((q) => q.sku === sku).length;
+      if (after !== 0) throw new Error(`${after} orphan quote(s) survived the product delete`);
+    });
+
+    await test('Sales order delete voids by default and hard-deletes on demand (F7)', async () => {
+      const prod = listOf(await request('/v2/master/products'))[0];
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST', body: JSON.stringify({ client_name: 'QA VOID CLIENT', items: [{ sku: prod.sku, qty: 1, unit_price: 5000 }] })
+      });
+      const voided = await request(`/v2/outbound/sales-orders/${so.id}`, { method: 'DELETE' });
+      if (!voided?.voided) throw new Error('DELETE did not void the SO');
+      const live = listOf(await request('/v2/outbound/sales-orders'));
+      if (live.some((x) => x.id === so.id)) throw new Error('voided SO still counted');
+      const archived = listOf(await request('/v2/outbound/sales-orders?include_void=true'));
+      if (!archived.some((x) => x.id === so.id)) throw new Error('voided SO not in the archive');
+
+      const second = await request('/v2/outbound/sales-orders', {
+        method: 'POST', body: JSON.stringify({ client_name: 'QA VOID CLIENT 2', items: [{ sku: prod.sku, qty: 1, unit_price: 5000 }] })
+      });
+      const hard = await request(`/v2/outbound/sales-orders/${second.id}?hard=true`, { method: 'DELETE' });
+      if (!hard?.deleted) throw new Error('hard delete did not report success');
+      const gone = listOf(await request('/v2/outbound/sales-orders?include_void=true'));
+      if (gone.some((x) => x.id === second.id)) throw new Error('hard-deleted SO still returned');
     });
 
     // --- QA simulasi KPI (B1..B8) -------------------------------------------

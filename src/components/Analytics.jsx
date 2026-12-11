@@ -211,9 +211,10 @@ export default function Analytics({ session, language }) {
     // ---------- 3. COGS / HPP & margin (riil, bukan hardcode 15%) ----------
     const cogsFromRows = cogsRows.reduce((a, r) => a + num(r.cogs ?? r.total_cogs ?? r.unit_cost), 0);
     const cogsTotal = num(pnl.cogs) || cogsFromRows;
-    const grossRevenue = num(pnl.gross_revenue) || sos.reduce((a, s) => a + num(s.total ?? s.grand_total), 0);
+    // Never fall back to SO totals: a confirmed order is not revenue (QA F1).
+    const grossRevenue = num(pnl.gross_revenue);
     const grossProfit = num(pnl.gross_profit) || grossRevenue - cogsTotal;
-    const grossMarginPct = grossRevenue > 0 ? (grossProfit / grossRevenue) * 100 : 0;
+    const grossMarginPct = grossRevenue > 0 ? (grossProfit / grossRevenue) * 100 : null;
     const netOperatingProfit = num(pnl.net_operating_profit) || grossProfit;
 
     const marginRows = cogsRows
@@ -224,9 +225,19 @@ export default function Analytics({ session, language }) {
         else if (num(r.unit_price) > 0) margin = ((num(r.unit_price) - num(r.cost_price)) / num(r.unit_price)) * 100;
         return { sku: r.sku || r.product_sku || '-', margin, method: r.method || r.costing_method || '-' };
       })
-      .filter((r) => r.margin != null && isFinite(r.margin));
-    const avgProductMargin = marginRows.length ? avg(marginRows.map((r) => r.margin)) : grossMarginPct;
-    const worstMargins = marginRows.slice().sort((a, b) => a.margin - b.margin).slice(0, 3);
+      // A finished good still carrying HPP 0 would report a 100% margin and drag
+      // the average up (QA F5): exclude uncosted products instead of averaging them.
+      .filter((r) => r.margin != null && isFinite(r.margin) && num(r.cost_price) > 0);
+    // finance/cogs does not always return per-SKU margin rows (fresh tenant), so
+    // the average falls back to master cost vs price — still excluding HPP 0
+    // products, which is what produced the misleading 100% in QA F5.
+    const masterMargins = merged
+      .filter((p) => num(p.cost_price) > 0 && num(p.unit_price) > 0)
+      .map((p) => ({ sku: p.sku || '-', margin: ((num(p.unit_price) - num(p.cost_price)) / num(p.unit_price)) * 100, method: 'master cost vs price' }));
+    const marginBasis = marginRows.length ? marginRows : masterMargins;
+    const avgProductMargin = marginBasis.length ? avg(marginBasis.map((r) => r.margin)) : null;
+    const worstMargins = marginBasis.slice().sort((a, b) => a.margin - b.margin).slice(0, 3);
+    const marginBasisLabel = marginRows.length ? 'finance/cogs margin_pct' : 'HPP master vs harga jual';
 
     // P&L can be empty (no sales in the period). In that case the honest margin
     // to show is the per-product costed margin from finance/cogs, not 0%.
@@ -239,7 +250,9 @@ export default function Analytics({ session, language }) {
     // ---------- 5. Reorder watch ----------
     const thresholdOf = (p) => num(p.reorder_point) || num(p.min_stock) || DEFAULT_REORDER_POINT;
     const defaultThresholdSkus = merged.filter((p) => !(num(p.reorder_point) || num(p.min_stock))).length;
-    const lowStock = merged.filter((p) => p.stock <= thresholdOf(p));
+    // Strictly below: stock sitting exactly on the threshold is not "low"
+    // (QA F8 — MB 10/10 and PSU 12/12 were counted as low stock).
+    const lowStock = merged.filter((p) => p.stock < thresholdOf(p));
     const reorderValue = lowStock.reduce((a, p) => a + Math.max(0, thresholdOf(p) - p.stock) * num(p.cost_price), 0);
 
     // ---------- 6. Serial traceability (units, not SKUs) ----------
@@ -255,8 +268,13 @@ export default function Analytics({ session, language }) {
 
     // ---------- 7. SCM: vendor spread, supplier performance, QC ----------
     const priceBySku = new Map();
+    // Orphan quotes (SKU deleted, quote row left behind) inflated "quote savings"
+    // with products nobody can buy (QA F4), so the card only counts live SKUs.
+    const liveSkus = new Set(merged.map((p) => p.sku).filter(Boolean));
+    const orphanQuotes = vps.filter((v) => (v.sku || v.product_sku) && !liveSkus.has(v.sku || v.product_sku)).length;
     vps.forEach((v) => {
       const sku = v.sku || v.product_sku || 'ALL';
+      if (sku !== 'ALL' && !liveSkus.has(sku)) return;
       const price = num(v.price ?? v.unit_price ?? v.quoted_price);
       if (!price) return;
       const arr = priceBySku.get(sku) || [];
@@ -279,8 +297,11 @@ export default function Analytics({ session, language }) {
     const qcPassed = qcs.filter((r) => PASS_STATES.includes(stateOf(r))).length;
     const qcRejected = qcs.filter((r) => REJECT_STATES.includes(stateOf(r))).length;
     const qcDecided = qcPassed + qcRejected;
-    const qcPassRate = qcDecided ? (qcPassed / qcDecided) * 100 : 0;
-    const qcRejectRate = qcDecided ? (qcRejected / qcDecided) * 100 : 0;
+    const qcPending = qcs.length - qcDecided;
+    // With zero decided inspections a "0%" reject rate is not a measurement —
+    // it is an empty denominator that QA reads as "always 0%" (F2).
+    const qcPassRate = qcDecided ? (qcPassed / qcDecided) * 100 : null;
+    const qcRejectRate = qcDecided ? (qcRejected / qcDecided) * 100 : null;
 
     const openPOs = pos.filter((p) => !['RECEIVED', 'CLOSED', 'CANCELLED', 'COMPLETED'].includes(String(p.status || '').toUpperCase()));
     const activeCapEx = openPOs.reduce((a, p) => a + num(p.total ?? p.total_amount ?? p.amount), 0);
@@ -338,13 +359,19 @@ export default function Analytics({ session, language }) {
       const start = so?.created_at || dn.so_date;
       if (start && dn.created_at) leadDays.push(daysBetween(start, dn.created_at));
     });
-    const orderToDelivery = leadDays.length
-      ? median(leadDays)
-      : median(sos.map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at)));
+    // No delivery note means no lead time: dividing zero was rendered as
+    // "0 hari · Optimal" (QA F6). Null renders as n/a instead.
+    const orderToDelivery = dns.length === 0
+      ? null
+      : (leadDays.length
+        ? median(leadDays)
+        : median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at))));
 
     const doneSO = sos.filter((s) => DONE_STATES.includes(String(s.status || '').toUpperCase())).length;
     const otrRate = sos.length ? (doneSO / sos.length) * 100 : 0;
-    const perfectOrderRate = Math.round((otrRate / 100) * (qcDecided ? qcPassRate / 100 : 1) * 1000) / 10;
+    const perfectOrderRate = (sos.length && qcDecided && orderToDelivery != null)
+      ? Math.round((otrRate / 100) * (qcPassRate / 100) * 1000) / 10
+      : null;
 
     // ---------- 10. Picking / packing productivity ----------
     const workerKeys = new Set(workers.map((w) => w.worker_name || w.worker_id || w.staff_name).filter(Boolean));
@@ -370,13 +397,15 @@ export default function Analytics({ session, language }) {
       inventoryValue, agingData, agingTotal, idleCapital, idleRatio,
       driftSources, driftPct, hasDrift,
       cogsTotal, grossRevenue, grossProfit, grossMarginPct, netOperatingProfit,
+      unbilledRevenue: num(pnl.unbilled_revenue), revenueBasis: pnl.revenue_basis || null, marginBasisLabel,
       avgProductMargin, worstMargins, turnoverRatio, pnlHasRevenue, marginShown,
       lowStockCount: lowStock.length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name),
       reorderValue, defaultThresholdSkus, productCount: merged.length,
       serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length, serialStockTotal, serialShipped,
       vendorSavings, vendorSkus: vendorSkuCount, competitiveSkus,
       supplierLeadTime, supplierOnTime, supplierCount: sups.length,
-      qcInspections: qcs.length, qcPassRate, qcRejectRate,
+      qcInspections: qcs.length, qcPassRate, qcRejectRate, qcPending,
+      orphanQuotes,
       openPOs: openPOs.length, activeCapEx,
       assemblyCount: rollups.length, assemblyCost, assemblyMin, assemblyMax, assemblySkus: rollups.map((r) => r.sku),
       scrapPct, scrapQty, scrapComponents, scrapComponentTotal, requiredQty,
@@ -453,11 +482,20 @@ export default function Analytics({ session, language }) {
         { title: 'Warehouse Valuation', value: formatIDR(m.inventoryValue), sub: `Σ nilai stok /inventory/balances — ${m.productCount} SKU`, level: 'info' },
         {
           title: 'Gross Margin per Produk',
-          value: `${fmtNum(m.marginShown)}%`,
-          sub: m.pnlHasRevenue ? 'Gross profit ÷ revenue (P&L)' : 'Rata-rata margin_pct finance/cogs — P&L belum ada penjualan',
-          level: m.marginShown >= 25 ? 'good' : m.marginShown >= 15 ? 'warn' : 'bad',
+          value: m.marginShown == null ? '—' : `${fmtNum(m.marginShown)}%`,
+          sub: m.pnlHasRevenue
+            ? 'Gross profit ÷ revenue (P&L — hanya barang yang sudah dikirim)'
+            : `Rata-rata margin produk ber-HPP — ${m.marginBasisLabel}`, 
+          level: m.marginShown == null ? 'na' : (m.marginShown >= 25 ? 'good' : m.marginShown >= 15 ? 'warn' : 'bad'),
         },
-        { title: 'Gross Profit', value: m.pnlHasRevenue ? formatIDR(m.grossProfit) : '—', sub: m.pnlHasRevenue ? 'managerial/pnl — gross_revenue − cogs' : 'pnl.gross_revenue = 0 (belum ada penjualan periode ini)', level: m.pnlHasRevenue ? 'info' : 'na' },
+        {
+          title: 'Gross Profit',
+          value: m.pnlHasRevenue ? formatIDR(m.grossProfit) : '—',
+          sub: m.pnlHasRevenue
+            ? `managerial/pnl — pendapatan dari surat jalan terkirim${m.unbilledRevenue ? ` · ${formatIDR(m.unbilledRevenue)} SO belum dikirim` : ''}`
+            : 'pnl.gross_revenue = 0 (belum ada pengiriman periode ini)',
+          level: m.pnlHasRevenue ? 'info' : 'na',
+        },
         { title: 'Net Operating Profit', value: m.pnlHasRevenue ? formatIDR(m.netOperatingProfit) : '—', sub: m.pnlHasRevenue ? 'managerial/pnl.net_operating_profit' : 'Butuh revenue/opex untuk menghitung NOP', level: m.pnlHasRevenue ? (m.netOperatingProfit >= 0 ? 'good' : 'bad') : 'na' },
         { title: 'Picking/Packing Productivity', value: m.workerCount ? `${fmtNum(m.productivity)} task/pekerja` : '—', sub: m.workerCount ? `managerial/worker-performance — ${m.workerCount} pekerja` : 'Belum ada data pekerja/pick-pack task', level: m.workerCount ? (m.productivity >= 20 ? 'good' : 'warn') : 'na' },
       ],
@@ -518,12 +556,23 @@ export default function Analytics({ session, language }) {
         {
           title: 'Vendor Best-Quote Savings',
           value: m.vendorSkus ? formatIDR(m.vendorSavings) : '—',
-          sub: m.vendorSkus ? `Rp/unit vs rata-rata quote · ${m.competitiveSkus} dari ${m.vendorSkus} SKU punya ≥2 quote` : 'scm/vendor-prices belum punya quote per SKU',
+          sub: m.vendorSkus
+            ? `Rp/unit vs rata-rata quote · ${m.competitiveSkus} dari ${m.vendorSkus} SKU punya ≥2 quote${m.orphanQuotes ? ` · ${m.orphanQuotes} quote yatim diabaikan` : ''}`
+            : (m.orphanQuotes ? `${m.orphanQuotes} quote menunjuk SKU yang sudah dihapus` : 'scm/vendor-prices belum punya quote per SKU'),
           level: m.vendorSkus ? 'good' : 'na',
         },
         { title: 'Supplier Lead Time', value: m.supplierCount ? `${fmtNum(m.supplierLeadTime)} hari` : '—', sub: `master/suppliers — ${m.supplierCount} supplier`, level: m.supplierCount ? (m.supplierLeadTime <= 7 ? 'good' : m.supplierLeadTime <= 14 ? 'warn' : 'bad') : 'na' },
         { title: 'Supplier On-Time Rate', value: m.supplierOnTime ? `${fmtNum(m.supplierOnTime)}%` : '—', sub: m.supplierOnTime ? 'Rata-rata on_time_rate supplier' : 'Belum ada on_time_rate terisi', level: m.supplierOnTime ? (m.supplierOnTime >= 95 ? 'good' : m.supplierOnTime >= 85 ? 'warn' : 'bad') : 'na' },
-        { title: 'QC Reject Rate', value: `${fmtNum(m.qcRejectRate)}%`, sub: `${m.qcInspections} inspeksi — pass ${fmtNum(m.qcPassRate)}%`, level: m.qcInspections === 0 ? 'na' : m.qcRejectRate <= 2 ? 'good' : m.qcRejectRate <= 5 ? 'warn' : 'bad' },
+        {
+          title: 'QC Reject Rate',
+          value: m.qcRejectRate == null ? '—' : `${fmtNum(m.qcRejectRate)}%`,
+          sub: m.qcInspections === 0
+            ? 'Belum ada inspeksi QC'
+            : (m.qcRejectRate == null
+              ? `${m.qcInspections} inspeksi — ${m.qcPending} masih PENDING, belum ada keputusan`
+              : `${m.qcInspections} inspeksi — pass ${fmtNum(m.qcPassRate)}% · ${m.qcPending} pending`),
+          level: m.qcRejectRate == null ? 'na' : (m.qcRejectRate <= 2 ? 'good' : m.qcRejectRate <= 5 ? 'warn' : 'bad'),
+        },
         { title: 'Active PO (CapEx)', value: formatIDR(m.activeCapEx), sub: `${m.openPOs} PO open / in-transit`, level: 'info' },
       ],
     },
@@ -559,9 +608,19 @@ export default function Analytics({ session, language }) {
       icon: <Truck size={17} color="#4338ca" />,
       note: 'Kecepatan kirim & akurasi pesanan',
       cards: [
-        { title: 'Order-to-Delivery', value: m.soCount || m.dnCount ? `${fmtNum(m.orderToDelivery)} hari` : '—', sub: `${m.soCount} SO → ${m.dnCount} surat jalan`, level: m.soCount || m.dnCount ? (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad') : 'na' },
+        {
+          title: 'Order-to-Delivery',
+          value: m.orderToDelivery == null ? '—' : `${fmtNum(m.orderToDelivery)} hari`,
+          sub: m.dnCount === 0 ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur` : `${m.soCount} SO → ${m.dnCount} surat jalan`,
+          level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
+        },
         { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? 'SO selesai ÷ total SO' : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
-        { title: 'Perfect Order Rate', value: m.soCount ? `${fmtNum(m.perfectOrderRate)}%` : '—', sub: m.soCount ? 'Composite: fulfillment × QC pass' : 'Butuh SO + inspeksi QC', level: m.soCount ? (m.perfectOrderRate >= 95 ? 'good' : m.perfectOrderRate >= 90 ? 'warn' : 'bad') : 'na' },
+        {
+          title: 'Perfect Order Rate',
+          value: m.perfectOrderRate == null ? '—' : `${fmtNum(m.perfectOrderRate)}%`,
+          sub: m.perfectOrderRate == null ? 'Butuh SO terkirim + inspeksi QC yang sudah diputuskan' : 'Composite: fulfillment × QC pass',
+          level: m.perfectOrderRate == null ? 'na' : (m.perfectOrderRate >= 95 ? 'good' : m.perfectOrderRate >= 90 ? 'warn' : 'bad'),
+        },
       ],
     },
     {
