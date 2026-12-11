@@ -41,8 +41,8 @@ const steps = [
   {
     titleEN: "4. Outbound & Delivery Notes",
     titleID: "4. Outbound & Surat Jalan",
-    descEN: "Process sales orders, generate pick/pack tasks, and issue Delivery Notes (Surat Jalan) with signed proof of delivery.\n\n💡 Example: A sales order for a ThinkPad triggers a pick task in bin PB-A-1-01, a pack task, and a Delivery Note for the courier.",
-    descID: "Proses pesanan penjualan, hasilkan tugas picking/packing, dan terbitkan Surat Jalan dengan bukti pengiriman tertandatangan.\n\n💡 Contoh: Pesanan penjualan ThinkPad memicu tugas picking di bin PB-A-1-01, tugas packing, dan Surat Jalan untuk kurir.",
+    descEN: "Process sales orders, create pick tasks (assign the picker, then complete with the picked qty), pack, and issue the Delivery Note: Ship posts the goods issue (stock down), Delivered raises the AR invoice.\n\n💡 Example: A sales order for a ThinkPad creates pick task PICK-2026-1234 for Rina in bin PB-A-1-01; after packing she completes it with 1 unit, the note is shipped (stock 3 → 2) and delivered (invoice issued).",
+    descID: "Proses pesanan penjualan, buat pick task (tentukan picker, lalu Selesaikan dengan qty terambil), packing, dan terbitkan Surat Jalan: Kirim mencatat goods issue (stok berkurang), Delivered menerbitkan AR Invoice.\n\n💡 Contoh: SO ThinkPad membuat pick task PICK-2026-1234 untuk Rina di bin PB-A-1-01; setelah packing ia menyelesaikannya dengan 1 unit, surat jalan dikirim (stok 3 → 2) lalu delivered (invoice terbit).",
     selector: null,
     placement: 'center',
     view: 'outbound'

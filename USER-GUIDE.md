@@ -8,7 +8,7 @@
 
 ## 1. Cara masuk
 1. Buka aplikasi (lokal: `http://localhost:5174`, produksi: `https://scm-erp-pied.vercel.app`).
-2. Klik tombol **⚡ Quick Demo Access — PT Kompakom** (mode lokal tidak butuh akun Supabase).
+2. Masuk dengan akun tenant Anda (email + password). Tombol **⚡ Quick Demo Access** hanya muncul bila server mengaktifkan demo (`ALLOW_DEMO_ACCESS=true`); di instance VPS produksi tombol ini sengaja dimatikan.
 3. Navigasi pakai **sidebar** kiri. Setiap tab fitur punya **deep-link** `#/modul/fitur` (mis. `#/inventory/serials`).
 
 ---
@@ -30,10 +30,12 @@
                                                           Debundle (3.4) = bongkar balik
 
                     ORDER-TO-CASH (jual & kirim)
-  Sales Order (4.1) ──► Picking (4.2) ──► Packing (4.3) ──► Surat Jalan/GI (4.4)
-        │                                                          │
-        ▼                                                          ▼
-  AR Invoice (5.3) → Bayar                                    stok berkurang (GI)
+  Sales Order (4.1) ──► Picking (4.2) ──► Packing (4.3) ──► Surat Jalan (4.4)
+        │                                                       │ DRAFT  (belum ada efek stok)
+        │                                                       ▼ Kirim  → GI: stok berkurang + serial SHIPPED
+        │                                                       ▼ Delivered → AR Invoice (5.3) + serial SOLD
+        ▼
+  AR Invoice (5.3) → Bayar
 
                     INVENTORY & KEUANGAN (lapisan kontrol)
   Ledger (1.3) · Serial (1.2) · Rack/Bin (1.1) · Transfer/Adjustment (1.4)
@@ -48,7 +50,7 @@
 | # | Fitur | Cara pakai | Aksi / endpoint |
 |---|---|---|---|
 | 1.1 | 3 Racks Overview | Tab **Overview** — lihat rak Prebuilt (PB-A), Barebone (BB-A), Spare-part (SP-*) per bin | `GET /inventory/balances` + `/master/bins` |
-| 1.2 | Serial Registry | Tab **Serials** — cari SN + isi form **"+ Daftar Serial"** (SN, SKU, status, bin, HPP) | `POST /inventory/serials` |
+| 1.2 | Serial Registry | Tab **Serials** — cari SN; pendaftaran manual wajib menyertakan **`ref_doc`** (GRN / assembly order / surat jalan) — SN harus bisa ditelusuri ke dokumen yang menggerakkan stok | `POST /inventory/serials` |
 | 1.3 | Stock Ledger | Tab **Ledger** — mutasi immutable; isi form **"Catat Mutasi"** untuk adjust/opening manual | `GET/POST /inventory/movements` |
 | 1.4 | Operations | Tab **Operations** — Transfer antar-bin & Adjustment (selisih) | `POST /inventory/transfers`, `/adjustments` |
 | 1.5 | Aging & Obsolescence | Tab **Aging** — bucket umur stok + idle capital + klasifikasi fast/med/slow/dead (dihitung dari ledger) | `GET /inventory/aging` |
@@ -70,7 +72,7 @@
 | # | Fitur | Cara pakai | Aksi |
 |---|---|---|---|
 | 3.1 | BOM Recipes | Tab **BOM** — lihat daftar resep + form **"Tambah Resep BOM Baru"** (target_sku + komponen `SKU:qty`) | `GET/POST /assembly/boms` |
-| 3.2 | Assembly Orders | Tab **Orders** — form "Buat Assembly Order" (qty + bin) → tombol **Complete** (konsumsi komponen + terima barang jadi + serial) | `POST /assembly/orders`, `PATCH .../complete` |
+| 3.2 | Assembly Orders | Tab **Orders** — form "Buat Assembly Order" (qty + bin) → **Selesaikan & Terbitkan SN**: konsumsi komponen per BOM **termasuk scrap**, barang jadi masuk stok dengan HPP roll-up, 1 serial per unit; double-complete ditolak 409 | `POST /assembly/orders`, `POST .../complete` (alias `PATCH`) |
 | 3.3 | Build Simulator | Tab **Simulator** — cek kecukupan komponen utk qty tertentu sebelum build | `POST /assembly/simulate` |
 | 3.4 | De-bundling | Tab **Debundle** — bongkar 1 unit prebuilt jadi komponen (kembalikan ke stok) | `POST /assembly/debundle` |
 
@@ -78,10 +80,30 @@
 
 | # | Fitur | Cara pakai | Aksi |
 |---|---|---|---|
-| 4.1 | Sales Orders | Tab **Orders** — form "Buat SO" (klien + item línea) | `POST /outbound/sales-orders` |
-| 4.2 | Picking (Single/Wave) | Tab **Picking** — form **"+ Single Pick"** + tombol **"Mulai Wave Picking"** (multi-SO) | `POST /outbound/pick-tasks`, `/pick-tasks/wave` |
-| 4.3 | Packing Station | Tab **Packing** — form packing (box, berat) utk verifikasi fisik | `POST /outbound/pack-tasks` |
-| 4.4 | Delivery Notes | Tab **Surat Jalan** — form "Buat SJ" → otomatis GI (kurangi stok per baris) + AR Invoice | `POST /outbound/delivery-notes` |
+| 4.1 | Sales Orders | Tab **Orders** — form "Buat SO" (klien + item). Status manual hanya `DRAFT/CONFIRMED/ON_HOLD/CANCELLED` — `SHIPPED/DELIVERED` datang dari surat jalan | `POST /outbound/sales-orders` |
+| 4.2 | Picking Engine | Tab **Picking** — form **Buat Pick Task** (SO opsional, SKU, qty, **operator/picker**, bin, catatan) → task masuk **Antrian Picking** → tombol **Selesaikan** menyimpan `picked_qty` + operator + waktu | `POST /outbound/pick-tasks`, `POST /outbound/pick-tasks/:id/complete`, `POST /outbound/pick-tasks/wave` |
+| 4.3 | Packing Station | Tab **Packing** — pilih SO, isi koli + berat, operator otomatis dari sesi → **Segel Dus** (tersimpan di `pack_tasks`) | `POST /outbound/pack-tasks` |
+| 4.4 | Delivery Notes | Tab **Surat Jalan** — **Terbitkan Surat Jalan** (DRAFT) → **Kirim (GI)** (stok keluar + serial SHIPPED) → **Tandai Delivered** (AR Invoice terbit, pendapatan diakui) | `POST /outbound/delivery-notes`, `POST .../:id/pick`, `POST .../:id/ship`, `POST .../:id/deliver` |
+
+### 4.2 Picking Engine — detail
+
+- **Form:** Sales Order (opsional; memilih SO otomatis mengisi SKU + qty baris pertama), SKU (dropdown menampilkan stok tersedia), qty, **Operator/Picker** (input bebas + datalist nama yang pernah dipakai), bin asal (otomatis dari produk), catatan.
+- **Validasi server:** SKU wajib dan harus milik tenant (404 `PICK_SKU_NOT_FOUND`), qty > 0 (400 `PICK_BAD_QTY`), qty ≤ stok (409 `PICK_INSUFFICIENT_STOCK`), SO harus ada bila diisi (404 `PICK_SO_NOT_FOUND`). Task selalu lahir **IN_PROGRESS** dengan `picked_qty = 0`.
+- **Menyelesaikan task:** tombol **Selesaikan** mengirim `picked_qty` (1..qty) + operator → status **COMPLETED**, `completed_at` terisi, double-complete ditolak 409 `PICK_ALREADY_COMPLETED`.
+- **Wave picking:** tombol **Mulai Wave Picking** mengambil SO terbuka (CONFIRMED/PICKING/ALLOCATED), membuat batch nyata di server, dan menampilkan `batch_number` hasil server.
+- **Dampak KPI:** kartu **Picking/Packing Productivity** membaca agregator `/managerial/worker-performance` → jumlah pekerja, task selesai, unit dipick, box dipack.
+- **Penting:** picking dan packing adalah **pencatatan kerja** (tidak memotong stok). Stok hanya berkurang saat surat jalan **Kirim (GI)**.
+
+### Aturan status & pemicu stok (ORDER-TO-CASH)
+
+| Dokumen | Status | Efek |
+|---|---|---|
+| Sales Order | `CONFIRMED` → `SHIPPED` → `DELIVERED` | hanya berubah karena surat jalan; `PUT/PATCH` ke status kirim ditolak 409 |
+| Pick Task | `IN_PROGRESS` → `COMPLETED` | mencatat operator + `picked_qty`; tanpa efek stok |
+| Pack Task | `COMPLETED` | mencatat koli/berat + operator; tanpa efek stok |
+| Surat Jalan | `DRAFT` | tidak ada efek stok, belum ada invoice |
+| Surat Jalan | `SHIPPED` | **GI per baris** (stok berkurang), serial `IN_STOCK → SHIPPED` |
+| Surat Jalan | `DELIVERED` | **AR Invoice** terbit dari baris SJ, serial `SHIPPED → SOLD`, pendapatan + COGS masuk P&L |
 
 ## 7. Modul 5 — Finance, COGS & AP/AR (`#/finance`)
 
@@ -109,7 +131,7 @@
 2. **Reorder/PO (2.1–2.2)** — generate PR bila stok tipis → konversi ke PO → setujui.
 3. **Terima barang (2.3)** — buat GRN → QC PASS → stok komponen naik + AP Bill terbit.
 4. **Rakit (3)** — pilih resep BOM → simulator → buat assembly order → complete → barang jadi + serial masuk stok.
-5. **Jual (4)** — buat SO → pick → pack → SJ → stok berkurang (GI) + AR Invoice terbit.
+5. **Jual (4)** — buat SO → buat pick task (isi operator, lalu **Selesaikan** dengan `picked_qty`) → packing (koli + berat) → **Terbitkan Surat Jalan** (DRAFT) → **Kirim (GI)** → stok berkurang → **Tandai Delivered** → AR Invoice terbit & pendapatan diakui.
 6. **Bayar (5)** — bayar AP ke vendor, terima AR dari klien; pantau COGS/Warranty.
 7. **Pantau (1)** — ledger, serial, aging, RMA sebagai jejak audit; stock opname (1.7) utk koreksi fisik.
 

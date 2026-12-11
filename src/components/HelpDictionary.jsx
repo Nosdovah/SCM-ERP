@@ -117,7 +117,7 @@ export default function HelpDictionary({ language, onOpenTutorial }) {
                 <li><strong>Step 5 (Inventory):</strong> {language === 'id' ? 'Pantau saldo stok, nomor seri, dan lokasi bin. Lakukan transfer antar-bin atau penyesuaian stok (stock adjustment) bila ditemukan selisih.' : 'Monitor stock balances, serial numbers, and bin locations. Perform inter-bin transfers or stock adjustments when discrepancies are found.'}</li>
                 <li><strong>Step 6 (SCM & QC):</strong> {language === 'id' ? 'Kelola Requisition, Purchase Order, Goods Receipt, QC Inspection, dan Retur ke Vendor (RTV).' : 'Manage Requisitions, Purchase Orders, Goods Receipts, QC Inspections, and Return-to-Vendor (RTV) cases.'}</li>
                 <li><strong>Step 7 (BOM & Assembly):</strong> {language === 'id' ? 'Tentukan Bill of Materials, lalu rakit barang jadi. Komponen otomatis dipotong dari stok dan HPP dihitung.' : 'Define the Bill of Materials, then assemble finished goods. Components are automatically deducted from stock and COGS is calculated.'}</li>
-                <li><strong>Step 8 (Outbound):</strong> {language === 'id' ? 'Proses Sales Order, hasilkan Pick Task & Pack Task, lalu terbitkan Surat Jalan (Delivery Note) dengan bukti pengiriman.' : 'Process Sales Orders, generate Pick & Pack Tasks, then issue the Delivery Note with proof of delivery.'}</li>
+                <li><strong>Step 8 (Outbound):</strong> {language === 'id' ? 'Proses Sales Order, buat Pick Task (isi operator lalu Selesaikan dengan qty terambil), packing, lalu terbitkan Surat Jalan: Kirim (GI) mengurangi stok, Delivered menerbitkan AR.' : 'Process Sales Orders, create Pick Tasks (assign the operator and complete them with the picked qty), pack, then issue the Delivery Note: Ship posts the GI, Delivered raises the AR.'}</li>
                 <li><strong>Step 9 (Finance):</strong> {language === 'id' ? 'Pantau HPP, tagihan utang (AP), faktur piutang (AR), dan pelunasan pembayaran.' : 'Track COGS, Accounts Payable bills, Accounts Receivable invoices, and payment settlement.'}</li>
               </ul>
 
@@ -137,12 +137,12 @@ export default function HelpDictionary({ language, onOpenTutorial }) {
                   {language === 'id' ? (
                     <>
                       <strong>1. Inbound (Pengadaan):</strong> Requisition → <strong>Purchase Order</strong> → Goods Receipt → QC Inspection → Stok masuk Inventory. Supplier mengirim material, gudang mencatat penerimaan, QC memverifikasi mutu.<br/>
-                      <strong style={{ display: 'block', marginTop: '0.5rem' }}>2. Outbound (Penjualan):</strong> <strong>Sales Order</strong> → Pick Task → Pack Task → Surat Jalan (Delivery Note) → Pengiriman ke pelanggan. Stok otomatis berkurang dan HPP tercatat.
+                      <strong style={{ display: 'block', marginTop: '0.5rem' }}>2. Outbound (Penjualan):</strong> <strong>Sales Order</strong> → <strong>Pick Task</strong> (operator + qty terambil) → Pack Task → Surat Jalan <em>DRAFT</em> → <strong>Kirim</strong> (GI: stok berkurang, serial keluar) → <strong>Delivered</strong> (AR Invoice terbit, pendapatan &amp; HPP diakui).
                     </>
                   ) : (
                     <>
                       <strong>1. Inbound (Procurement):</strong> Requisition → <strong>Purchase Order</strong> → Goods Receipt → QC Inspection → Stock enters Inventory. The supplier ships materials, the warehouse logs receipt, and QC verifies quality.<br/>
-                      <strong style={{ display: 'block', marginTop: '0.5rem' }}>2. Outbound (Sales):</strong> <strong>Sales Order</strong> → Pick Task → Pack Task → Delivery Note (Surat Jalan) → Shipment to customer. Stock decrements automatically and COGS is recorded.
+                      <strong style={{ display: 'block', marginTop: '0.5rem' }}>2. Outbound (Sales):</strong> <strong>Sales Order</strong> → <strong>Pick Task</strong> (operator + picked qty) → Pack Task → Delivery Note <em>DRAFT</em> → <strong>Ship</strong> (goods issue: stock down, serials out) → <strong>Delivered</strong> (AR invoice, revenue &amp; COGS recognised).
                     </>
                   )}
                 </div>
