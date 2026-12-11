@@ -43,12 +43,33 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
     setGrnLine({ sku: '', qty: '' });
   };
   const removeGrnLine = (sku) => setGrnForm({ ...grnForm, items: grnForm.items.filter(i => i.sku !== sku) });
-  const handleCreateGRN = (e) => {
+  const handleCreateGRN = async (e) => {
     e.preventDefault();
-    if (!grnForm.supplier_name) { alert('Pilih pemasok terlebih dahulu.'); return; }
-    if (!grnForm.items.length) { alert('Tambahkan minimal 1 baris item (Pilih SKU + Qty).'); return; }
-    apiService.scm.createGoodsReceipt({ supplier_name: grnForm.supplier_name, po_number: grnForm.po_number, items: grnForm.items }).then(grn => { if (grn) setGrnList(prev => [grn, ...prev]); });
-    setGrnForm({ supplier_name: '', po_number: '', items: [] });
+    setGrnError(null);
+    // The PO already carries the supplier; only a GRN with neither a PO nor a
+    // supplier is ambiguous.
+    if (!grnForm.supplier_name && !grnForm.po_number) { setGrnError('Pilih pemasok atau referensi PO terlebih dahulu.'); return; }
+    if (!grnForm.items.length) { setGrnError('Tambahkan minimal 1 baris item (Pilih SKU + Qty).'); return; }
+    try {
+      // createGoodsReceipt throws now, so a rejected GRN shows the reason instead
+      // of vanishing (QA F3: form filled, button pressed, no document, no error).
+      const grn = await apiService.scm.createGoodsReceipt({
+        supplier_name: grnForm.supplier_name,
+        po_number: grnForm.po_number || undefined,
+        items: grnForm.items.map((i) => ({ sku: i.sku, qty: Number(i.qty) })),
+      });
+      const [grns, prods] = await Promise.all([
+        apiService.scm.getGoodsReceipts(),
+        apiService.masterData.getProducts(),
+      ]);
+      if (Array.isArray(grns)) setGrnList(grns);
+      else if (grn) setGrnList((prev) => [grn, ...prev]);
+      if (Array.isArray(prods)) setProducts(prods);
+      setPoSuccessBanner(`GRN ${grn?.gr_number || ''} dibuat — status ${grn?.status || 'PENDING_QC'}, menunggu inspeksi QC.`);
+      setGrnForm({ supplier_name: '', po_number: '', items: [] });
+    } catch (err) {
+      setGrnError(err?.message || 'Gagal membuat GRN.');
+    }
   };
   const [vendorForm, setVendorForm] = useState({ supplier_name: '', sku: '', price: '', lead_days: '', defect_rate: '', rating: '' });
   const handleCreateVendorPrice = (e) => {
@@ -144,6 +165,9 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
     failCount: 0, 
     note: '' 
   });
+  const [qcBusy, setQcBusy] = useState(false);
+  const [qcError, setQcError] = useState(null);
+  const [grnError, setGrnError] = useState(null);
 
   const isId = language === 'id';
   const formatIDR = (val) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val || 0);
@@ -264,24 +288,72 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
     setPoSuccessBanner(isId ? `Purchase Requisition berhasil dikonversi menjadi Purchase Order: ${newPO.po_number}!` : `PR converted to PO: ${newPO.po_number}!`);
   };
 
-  const handleExecuteQC = (e) => {
+  const handleExecuteQC = async (e) => {
     e.preventDefault();
-    const targetPO = selectedPO || purchaseOrders[0];
-    const updatedPOs = purchaseOrders.map(p => p.id === targetPO?.id ? { ...p, status: 'FULL' } : p);
-    const updatedGRNs = grnList.map(g => g.po_number === targetPO?.po_number || g.gr_number === 'GRN-2026-0043' ? { ...g, status: 'QC_RELEASED' } : g);
-
-    setPurchaseOrders(updatedPOs);
-    setGrnList(updatedGRNs);
-    apiService.scm.qcAction(targetPO?.po_number || 'PO-2026-0043', { action: 'PASS', target_bin: 'SP-CPU-A-01' });
+    setQcBusy(true);
+    setQcError(null);
+    const targetPO = selectedPO;
     try {
-      localStorage.setItem('moai_v2_pos', JSON.stringify(updatedPOs));
-      localStorage.setItem('moai_v2_grn', JSON.stringify(updatedGRNs));
-    } catch (err) {
-      console.error('Failed to save QC state to localStorage', err);
-    }
+      // A QC release is only meaningful against a goods receipt. The old code
+      // flipped the PO to FULL and the GRN to QC_RELEASED in local state and
+      // called the action with a PO number, so no GRN, no stock movement and no
+      // inspection were ever created (QA F2/F3).
+      let grn = grnList.find((g) =>
+        targetPO?.po_number && g.po_number === targetPO.po_number &&
+        !['QC_RELEASED', 'REJECTED'].includes(String(g.status).toUpperCase()));
 
-    setShowQCModal(false);
-    alert(isId ? `QC Inspection lolos! Unit dipindahkan dari zona QUARANTINE ke rak kategori via movement QC_RELEASE.` : `QC passed! Goods put away to category rack via QC_RELEASE.`);
+      if (!grn && targetPO) {
+        const po = purchaseOrders.find((p) => p.po_number === targetPO.po_number) || targetPO;
+        const rawItems = Array.isArray(po.items) && po.items.length
+          ? po.items
+          : (po.sku ? [{ sku: po.sku, qty: po.qty }] : []);
+        const items = rawItems
+          .map((i) => ({ sku: i.sku || i.product_sku, qty: Number(i.qty) || 0 }))
+          .filter((i) => i.sku && i.qty > 0);
+        if (!items.length) {
+          throw new Error('PO ini tidak punya baris item. Buat GRN lewat tab “Receiving & QC Gate”.');
+        }
+        grn = await apiService.scm.createGoodsReceipt({
+          po_number: po.po_number,
+          supplier_name: po.supplier_name,
+          items,
+        });
+      }
+      if (!grn) throw new Error('Tidak ada GRN untuk PO ini — buat GRN terlebih dahulu.');
+
+      const pass = Number(qcForm.passCount) || 0;
+      const fail = Number(qcForm.failCount) || 0;
+      const action = fail > 0 && pass === 0 ? 'REJECT' : 'PASS';
+      const result = await apiService.scm.qcAction(grn.gr_number || grn.id, {
+        action,
+        note: qcForm.note,
+        pass_qty: pass,
+        reject_qty: fail,
+        serials: qcForm.serialsScanned
+          ? qcForm.serialsScanned.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+          : undefined,
+      });
+
+      const [grns, pos, prods] = await Promise.all([
+        apiService.scm.getGoodsReceipts(),
+        apiService.scm.getPurchaseOrders(),
+        apiService.masterData.getProducts(),
+      ]);
+      if (Array.isArray(grns)) setGrnList(grns);
+      if (Array.isArray(pos)) setPurchaseOrders(pos);
+      if (Array.isArray(prods)) setProducts(prods);
+
+      setShowQCModal(false);
+      setPoSuccessBanner(
+        action === 'REJECT'
+          ? `QC ${grn.gr_number}: ${fail} unit ditolak, dikarantina untuk retur vendor.`
+          : `QC ${grn.gr_number} lolos — ${pass || grn.qty || ''} unit masuk stok${result?.ap_bill ? ', AP bill dibuat otomatis' : ''}.`
+      );
+    } catch (err) {
+      setQcError(err?.message || 'QC gagal diproses.');
+    } finally {
+      setQcBusy(false);
+    }
   };
 
   // Flow #11 Inbound Return Handlers
@@ -616,6 +688,11 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
               <button type="button" onClick={addGrnLine} style={{ padding: '0.5rem 0.8rem', backgroundColor: '#e2e8f0', color: '#334155', border: 'none', borderRadius: '0.375rem', fontWeight: '600', cursor: 'pointer' }}>+ Tambah Baris</button>
               <button type="submit" style={{ padding: '0.5rem 0.9rem', backgroundColor: 'var(--accent-color)', color: '#fff', border: 'none', borderRadius: '0.375rem', fontWeight: '600', cursor: 'pointer' }}>+ Buat GRN</button>
             </div>
+            {grnError && (
+              <div id="grn-error" style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '0.5rem 0.65rem', borderRadius: '0.375rem', fontSize: '0.8rem', fontWeight: '600' }}>
+                {grnError}
+              </div>
+            )}
             {grnForm.items.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
                 {grnForm.items.map(it => (
@@ -1073,9 +1150,15 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                 Setelah konfirmasi: Unit yang lolos akan dibuatkan baris <code>serial_numbers</code> status <code>IN_STOCK</code> dan diposting movement <code>QC_RELEASE</code> ke rak utama.
               </div>
 
+              {qcError && (
+                <div id="qc-error" style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '0.5rem 0.65rem', borderRadius: '0.375rem', fontSize: '0.8rem', fontWeight: '600' }}>
+                  {qcError}
+                </div>
+              )}
+
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button type="button" onClick={() => setShowQCModal(false)} style={{ padding: '0.5rem 1rem', border: '1px solid var(--border-color)', borderRadius: '0.375rem', backgroundColor: 'transparent', cursor: 'pointer' }}>Batal</button>
-                <button id="btn-confirm-qc" type="submit" style={{ padding: '0.5rem 1.25rem', border: 'none', borderRadius: '0.375rem', backgroundColor: '#047857', color: '#ffffff', fontWeight: '600', cursor: 'pointer' }}>Konfirmasi QC & Putaway</button>
+                <button id="btn-confirm-qc" type="submit" disabled={qcBusy} style={{ padding: '0.5rem 1.25rem', border: 'none', borderRadius: '0.375rem', backgroundColor: qcBusy ? '#94a3b8' : '#047857', color: '#ffffff', fontWeight: '600', cursor: qcBusy ? 'not-allowed' : 'pointer' }}>{qcBusy ? 'Memproses…' : 'Konfirmasi QC & Putaway'}</button>
               </div>
             </form>
           </div>
