@@ -1,94 +1,140 @@
-# MOAI Supply Chain ERP
+# MOAI Supply Chain ERP v2.0
 
-A modernized, enterprise-grade, real-time Kanban dashboard designed for managing End-to-End Supply Chain and Logistics operations. MOAI ERP creates a strict separation between **Ordering Preparation**, **Material Delivery**, and subsequent logistical operations, enforcing stringent compliance logic via a dynamic "100% Clarified Order Checklist".
+End-to-end supply-chain and manufacturing ERP for distributor / system-integrator businesses: purchase → receiving → QC gate → inventory → BOM assembly → sales, picking, packing, delivery → AR/AP, COGS and a 28-card KPI dashboard. React SPA + Express REST API, multi-tenant, durable in PostgreSQL.
 
-## ✨ Key Enterprise Features
+The v1 "Kanban + checklist" screens still ship under the legacy routes, but the product is now the v2 flow below: every document is a server-owned record with a state machine, server-computed totals, and an audit trail.
 
-- **Multi-Tenant Architecture**: Robust company scoping. Multiple organizations can use the platform on the same database, with all users, orders, and master data strictly siloed to their registered `company_name`.
-- **Role-Based Access Control (RBAC)**: Strict governance using modular user roles (`Admin`, `Procurement`, `Customs`, `Warehouse`, `Logistics`, `Viewer`). Actions like creating orders, modifying checklists, or advancing pipeline stages are programmatically restricted based on departmental authorization.
-- **Audit Trails & Lead Time Analytics**: The system autonomously logs every stage transition, checklist completion, and order creation. A dedicated **Analytics Dashboard** aggregates this data to visualize supply chain bottlenecks and calculate exact stage-by-stage lead times.
-- **Master Data Management**: Avoid data entry corruption with strict Supplier and SKU management. Users must define Items in the Master Data directory, which dynamically populates procurement dropdowns during Order Creation.
-- **Cloud Document Uploads**: Integrated with Supabase Storage, allowing Customs and Logistics personnel to directly upload PDF/Image proofs (like Air Waybills or Import Permits) to specific tasks to satisfy audit requirements.
-- **Secure Authentication**: Built-in login, sign-up, and forgot password flows using Supabase Auth.
-- **Six-Process Kanban Architecture**: Comprehensive workflow spanning Ordering Preparation, Material Delivery, Custom Clearance, WH Management, EID Last Mile, and Local 3PP Flow.
-- **Real-Time Data Sync**: Powered by Supabase WebSockets, board updates (drag & drop, checklists, new orders) sync instantly across all authenticated clients without requiring a page refresh.
-- **Modular Codebase Architecture**: Clean, scalable React component structure separating concerns (Auth, Sidebar, KanbanBoard, Drawer, MasterData, Analytics).
+## Modules
 
-## 🎓 Academic Context: SAP-Inspired Digital Transformation
+| Module | Screens / endpoints | Invariants the API enforces |
+|---|---|---|
+| Master data | `/v2/master/{products,clients,suppliers,warehouses,zones,bins,brands,operational}` | unique SKU/code per tenant, `reorder_point` per SKU, client `npwp` + `billing_address` + `payment_terms` |
+| Procurement | `/v2/scm/{purchase-orders,goods-receipts,qc-inspections,requisitions,rtv,vendor-prices}` | PO needs items; GRN must reference a live PO; release only through the QC action; AP bill = PO total |
+| Inventory | `/v2/inventory/{balances,movements,serials,aging,transfers,adjustments,rma,normalize-counted}` | `qty > 0` always; movement type decides direction; counted UoM stays whole; every movement is tenant-stamped |
+| Assembly | `/v2/assembly/{boms,orders,simulate,debundle}` | consumption = `qty × (1 + scrap%)`, rounded up for UNIT/PCS/SET; HPP rolls up into the finished good; one serial per built unit; double completion → 409 |
+| Outbound | `/v2/outbound/{sales-orders,delivery-notes,pick-tasks,pack-tasks}` | SJ derives from the SO, `DRAFT → PICKED → SHIPPED → DELIVERED`; goods issue on SHIPPED; status cannot be forced |
+| Finance | `/v2/finance/{ar-invoices,ap-bills,cogs,payments,warranty-tickets,audit-trail}` + `/v2/company/profile` | AR is issued from a DELIVERED note, revenue is recognised there; DPP + PPN + total computed server-side |
+| Managerial | `/v2/managerial/{pnl,executive-dashboard,worker-performance}` | one P&L basis for both feeds; honest `null` instead of a zero denominator |
+| RPC | `/v2/rpc/{post-grn,allocate-so,execute-assembly,ship-order,transfer-stock,debundle}` | atomic multi-step operations used by integrations |
 
-This project was developed as a technical solution for the **SAP-Inspired Digital Transformation Proposal** assignment. It serves as the functional prototype and digital solution design for integrating Demand, Sales, and Finance.
+## Architecture
 
-### How this system fulfills the assignment rubric:
-- **Management Dashboard**: Fully implemented via the `Analytics` module. It tracks real-time KPIs including:
-  - *Order Fulfillment* (Total Orders Tracked)
-  - *Procurement Lead Time* (Average Lead Time per Stage & Bottleneck Analysis)
-  - *Inventory Accuracy & Stockout Frequency* (Total Inventory Value & Low Stock Alerts)
-- **Digital Solution Design (Integrated Flow)**: Implemented via a custom **2-column Grid Kanban Board** that maps the demand-to-cash process across 6 distinct phases (Ordering Preparation, Material Delivery, Custom Clearance, WH Management, EID Last Mile, and 3PP Local Flow).
-- **Integration Logic & Compliance**: Enforced via a strict "100% Clarified Order Checklist". The system programmatically restricts stage progression until specific documents (e.g., Import Permits, Air Waybills) and data points (e.g., VC/WBS numbers) are provided by the correct departmental role.
+```
+React 19 + Vite SPA  ──/api──▶  Express (server/server.js)
+   (src/)                          │
+                                   ├─ auth: HMAC session token  moai_sess_…  (AUTH_SECRET)
+                                   ├─ tenant scope: visibleTo()/scopeCompany() on every row
+                                   └─ collections (server/store.js)
+                                          │
+                          ┌───────────────┴───────────────┐
+                     PostgreSQL v2_store              Supabase v2_store
+                   (self-host / any Postgres)      (hosted deployment)
+```
 
-> **Note to Graders:** The 10-15 page consultant report, financial/operational impact analysis narratives, and the static demand-to-cash flow diagrams are maintained as separate deliverables alongside this repository.
+- **Persistence** — `server/store.js` keeps 33 collections, each persisted as one row of the `v2_store` table (`collection`, `data`, `updated_at`). Hydration happens before every `/api/v2` request; mutating requests are flushed **before** the 2xx, so a write is durable when the client sees success. A Supabase mirror is still supported for the hosted deployment, with an in-memory fallback as a last resort.
+- **Realtime** — successful writes emit on a shared bus; `GET /api/stream` fans them out over SSE as collection-change events, so dashboards refresh without polling (the stream is mounted before the auth gate because `EventSource` cannot send an `Authorization` header).
+- **Auth** — email/password login issuing a signed `moai_sess_` token; every v2 route is fail-closed (no token → 401). Anonymous "quick demo" access exists but is disabled by default (`ALLOW_DEMO_ACCESS`).
+- **Tenant isolation** — the user's `company_name` is the only authority; an omitted/forged `?company_name=` cannot widen the scope. Rows created by the server are stamped with the caller's tenant.
 
-## 🛠️ Tech Stack
-
-- **Frontend Environment**: React 19 + Vite
-- **Styling**: Vanilla CSS with modern Bento-style UI
-- **Icons**: Lucide React
-- **Backend & Database**: Supabase (PostgreSQL 15+ + Real-time WebSockets + Supabase Storage) & Node.js Express Serverless (Vercel)
-
-## 📚 Technical Documentation
-
-- **[Infrastruktur & Spesifikasi Skema/API](INFRASTRUCTURE_ARCHITECTURE.md)**: Dokumentasi arsitektur teknis lengkap (Vercel, Express, Supabase), 55 tabel relasional database, 6 atomic RPC, serta katalog representasi endpoint API (V2 REST & PostgREST).
-- **[Panduan Pengujian API](API_DOCUMENTATION.md)**: Panduan cURL dan skrip otomatis pengujian backend REST API.
-
-
-## 🚀 Getting Started
-
-### 1. Install Dependencies
-
-Ensure you have Node.js installed, then run:
+## Quick start
 
 ```bash
 npm install
+npm run build                      # Vite build → dist/ (served by Express)
+node server/server.js              # API + SPA on PORT (default 5000)
+curl -s localhost:5000/api/health  # {"status":"healthy","durable":true,...}
 ```
 
-### 2. Supabase Database Setup
-
-This application requires a Supabase PostgreSQL backend to function securely and handle the real-time enterprise logic.
-
-1. Create a new project at [Supabase](https://supabase.com).
-2. Go to the **SQL Editor** in your Supabase dashboard.
-3. Open the `supabase_schema.sql` file provided in this repository.
-4. Copy and execute the SQL query. This automatically provisions the required tables (`orders`, `companies`, `items`, `suppliers`, `order_history`), configures Row Level Security (RLS) policies, provisions the `documents` storage bucket, and enables WebSocket broadcasts.
-
-### 3. Environment Variables
-
-1. Create a `.env` file in the root directory.
-2. Add your project-specific Supabase credentials:
+PostgreSQL is the supported backend. Point `DATABASE_URL` at any Postgres 13+ database; the `v2_store` table and the legacy compatibility tables are created on first request.
 
 ```env
-VITE_SUPABASE_URL=https://your-project-url.supabase.co
-VITE_SUPABASE_ANON_KEY=your-anon-public-key
+DATABASE_URL=postgres://user:pass@127.0.0.1:5432/moai_erp
+AUTH_SECRET=<32+ random chars>      # without it, tokens are signed with a default secret
+PORT=5000
+ALLOW_DEMO_ACCESS=false             # keep demo login off in shared environments
+# Optional: hosted Supabase mirror
+# SUPABASE_URL=... SUPABASE_ANON_KEY=... SUPABASE_SERVICE_ROLE_KEY=...
+# Optional: real invoice e-mail (otherwise the send is recorded, not transmitted)
+# SMTP_URL=smtp://user:pass@host:587
 ```
 
-### 4. Run the Development Server
+`GET /api/health` reports the truth about the deployment: `persistence.mode`, `durable`, `collections`, and `checks.{auth,auth_secret,demo_access,sse}`.
+
+## Self-hosted deployment
+
+The reference deployment runs on a single Linux VM:
+
+- `moai-erp.service` — `node server/server.js`, `EnvironmentFile=/etc/moai-erp/env`, `Restart=always`, listens on `127.0.0.1:8090`.
+- Express serves `dist/` and `/api` on the same origin (no CORS, no separate CDN).
+- Backups — `scripts/backup-db.sh` + a daily systemd timer, 7-day retention.
+- Ingress — the VM has no inbound ports, so the app is exposed through `cloudflared tunnel --url http://127.0.0.1:8090` (the `*.trycloudflare.com` hostname changes on restart).
+
+Vercel deployment (`https://scm-erp-pied.vercel.app`) works but is **not durable** unless `DATABASE_URL`/`SUPABASE_*` is set in the project environment — without it `/api/health` reports `durable:false` and data resets.
+
+## Business rules worth knowing before you change code
+
+- **Totals belong to the server.** `PO/GRN/SO/SJ/AR` totals and line sums are computed from items, never trusted from the payload.
+- **Revenue is recognised on DELIVERED**, not on order confirmation or shipment; `revenue_basis: "delivery_notes_delivered"`, and shipped-but-undelivered value is exposed as `unbilled_revenue`.
+- **One stock choke point.** Every movement goes through `applyStockMovement()` — `qty <= 0` → `400 MOV_BAD_QTY`, direction from the movement type, tenant stamped, `company_name` filled.
+- **VOID, not delete.** Documents void by default (kept with `status: VOID` + `voided_at`); `?hard=true` removes. KPI lists exclude VOID, the archive is available via `?include_void=true`.
+- **Counted units stay integers.** Scrap allowances are rounded up for UNIT/PCS/BOX/…; measured UoM (KG/M/L) keep decimals.
+- **State machines:** SO status changes only through documents; delivery notes move through `pick → ship → deliver`; QC release only through the inspection action; double actions → 409.
+
+## Invoicing
+
+- **Issuer profile** (`GET/PUT /v2/company/profile`, Settings → *Faktur & PPN*): legal name, address, NPWP, bank, invoice note, PPN on/off + rate (0–100, else `400 PROFILE_BAD_PPN`). The response returns `billing: { complete, missing }`.
+- **Client billing identity** lives in master data (`npwp`, `billing_address`, `email`, `payment_terms`); the invoice snapshots it at issue time, and reads fall back to the master when the snapshot is empty (`identity_from_master`).
+- **Payment terms** — `NET 21`, `NET-45`, `14 hari`, `COD` are parsed from the client master (then the SO, then NET 30); due date = issue + term. Legacy invoices whose stored term disagrees are flagged `term_mismatch`.
+- **PPN** — `tax_rate = ppn_enabled ? ppn_rate : 0`, `tax_amount = round(dpp × rate / 100)`, `total = dpp + tax`.
+- **Delivery** — `POST /v2/finance/ar-invoices/:id/send|email` records who/when/channel/recipient (`sent_at`, `sent_to`, `sent_count`, audit `SEND`) and returns `transport: "recorded"` unless SMTP is configured; `POST …/notify` records a reminder; `GET …/print` returns a printable HTML invoice (issuer block, client NPWP/address, DPP/PPN/total, bank, `window.print()`). The token may ride in the query (`?token=`) **only** for `GET …/print`, because a new tab cannot set an `Authorization` header.
+- **Legacy repair** — `POST /v2/finance/ar-invoices/repair-billing` (dry-run by default, `?dry_run=false` applies) fills missing identity/totals and recomputes due dates for **unpaid** invoices from the client's current term. A boot migration fills missing `dpp/tax_amount/total/balance` on old rows so KPI sums never hit `undefined`.
+
+## Testing & QA gates
 
 ```bash
-npm run dev
+node test_api.js http://127.0.0.1:8090/api        # 75 checks — full API regression gate
+node scripts/qa-e2e.mjs http://127.0.0.1:8090/api # 48 checks — PO→GRN→QC→BOM→assembly→SO→SJ→AR
+node scripts/prove-r1r2r3.mjs <base>/api          # 10 checks — quantities, whole units, VOID archive
+node scripts/prove-r5-invoice.mjs <base>/api      # 23 checks — invoice delivery, billing identity, terms, PPN, repairs
+npm test                                          # API suite + store durability + persistence e2e
 ```
 
-Open your browser to `http://localhost:5173` to view the app!
+The E2E and proof scripts provision their own tenant and assert the 400/404/409 contracts, so they can be pointed at any environment (`…/api`) without touching real data. `tests/` holds the Playwright UI specs.
 
-## 📖 Checklist Validation Logic
+## Maintenance utilities
 
-To ensure workflow integrity, cards cannot be arbitrarily moved forward into the next pipeline unless prerequisite tasks are completed by an authorized Role.
+| Task | Command |
+|---|---|
+| Normalise legacy fractional counted stock (writes `ADJ_NORMALIZE` movements) | `POST /v2/inventory/normalize-counted` (`?dry_run=false` applies) |
+| Fill/repair legacy invoice billing data + due dates | `POST /v2/finance/ar-invoices/repair-billing` (`?dry_run=false` applies) |
+| Remove QA leftovers for a tenant (service stopped) | `node scripts/qa-cleanup.js "TENANT NAME"` |
+| Nightly database dump | `scripts/backup-db.sh` (+ `moai-erp-backup.timer`) |
+| Reset all persistence (destructive) | delete the `v2_store` rows, restart the service |
 
-Example built-in prerequisites:
+Boot-time repairs (`SKIP_STOCK_REPAIR=1` opts out) run once per start, are idempotent, and log what they changed.
 
-- **Move to VC & WBS**: Requires "Verify 100% clarified order..." to be checked.
-- **Move to Review Stock**: Requires "Value Contract & WBS validation" to be checked.
-- **Move to BoQ & Premium Proposal**: Requires solution checking, NIF file preparation, and stock evaluation.
-- **Move to Process 2 (Release Inquiry)**: Requires completed Premium Proposals and operational RO planning.
-- **Move to Custom Declaration**: Requires Pre-alert receipt, shipping documents review, and an import permit upload.
-- **Move to Release & Delivery**: Requires physical customs visit, duty payment, and local law compliance.
-- **Process 4 (WH Management)**: Requires warehouse capacity setups, inventory reconciliations, and outbound prioritization.
-- **Process 6 (Local 3PP Flow)**: Requires Sourcing & Local Supply validations and PO/GR closures.
+## Repository layout
+
+```
+server/        Express API, persistence (store.js, db.js), schema bootstrap
+src/           React 19 SPA (components/, components/v2/, services/apiService.js)
+scripts/       QA proofs, cleanup, backups, durability tests
+tests/         Playwright UI specs
+api/           Vercel serverless entry point
+local_db/      Local Postgres schema
+dist/          Built SPA (generated by npm run build)
+```
+
+## Technical documentation
+
+- [INFRASTRUCTURE_ARCHITECTURE.md](INFRASTRUCTURE_ARCHITECTURE.md) — schema, storage model, API catalogue.
+- [API_DOCUMENTATION.md](API_DOCUMENTATION.md) — cURL walkthrough of the REST surface.
+- [USER-GUIDE.md](USER-GUIDE.md) — end-user walkthrough of the modules.
+- [QA reports](QA-Bulk-Test-Report.md) — findings from the QA rounds and their resolutions.
+
+## Known limitations
+
+- Vercel without `DATABASE_URL`/`SUPABASE_*` is not durable (`durable:false`) — data resets between cold starts.
+- No mail transport is bundled: invoice "send" is recorded and the printable document opens; set `SMTP_URL` for real transmission.
+- The self-hosted tunnel hostname is ephemeral; a permanent hostname needs a named tunnel or a DNS/port-forward change by the infrastructure owner.
+- The legacy v1 Kanban/checklist endpoints remain for compatibility and are documented separately in `API_DOCUMENTATION.md`.
