@@ -244,7 +244,12 @@ export default function Analytics({ session, language }) {
 
     // ---------- 6. Serial traceability (units, not SKUs) ----------
     const serialProducts = merged.filter((p) => p.is_serial || p.track_serial);
-    const serialSet = new Set(serials.map((s) => s.serial_no || s.serial || s.sn).filter(Boolean));
+    // Only serials still on hand count against stock: shipped units keep their
+    // SN record, and counting them made coverage read 200% (capped to 100%).
+    const inStockSerial = (s) => !s.status || /IN_STOCK|AVAILABLE|RECEIVED/i.test(String(s.status));
+    const serialRows = serials.filter(inStockSerial);
+    const serialSet = new Set(serialRows.map((s) => s.serial_no || s.serial || s.sn).filter(Boolean));
+    const serialShipped = serials.length - serialRows.length;
     const serialStockTotal = serialProducts.reduce((a, p) => a + num(p.stock), 0);
     const serialCoverage = serialStockTotal > 0 ? Math.min(100, (serialSet.size / serialStockTotal) * 100) : null;
 
@@ -368,7 +373,7 @@ export default function Analytics({ session, language }) {
       avgProductMargin, worstMargins, turnoverRatio, pnlHasRevenue, marginShown,
       lowStockCount: lowStock.length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name),
       reorderValue, defaultThresholdSkus, productCount: merged.length,
-      serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length, serialStockTotal,
+      serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length, serialStockTotal, serialShipped,
       vendorSavings, vendorSkus: vendorSkuCount, competitiveSkus,
       supplierLeadTime, supplierOnTime, supplierCount: sups.length,
       qcInspections: qcs.length, qcPassRate, qcRejectRate,
@@ -469,7 +474,9 @@ export default function Analytics({ session, language }) {
         {
           title: 'Serial Traceability',
           value: m.serialCoverage == null ? '—' : `${fmtNum(m.serialCoverage)}%`,
-          sub: m.serialCoverage == null ? 'Tidak ada stok produk serial' : `${m.serialCount} SN ÷ ${m.serialStockTotal} unit stok (${m.serialProductCount} SKU serial)`,
+          sub: m.serialCoverage == null
+            ? 'Tidak ada stok produk serial'
+            : `${m.serialCount} SN in-stock ÷ ${m.serialStockTotal} unit stok (${m.serialProductCount} SKU serial${m.serialShipped ? `, ${m.serialShipped} SN terkirim` : ''})`,
           level: m.serialCoverage == null ? 'na' : (m.serialCoverage >= 95 ? 'good' : m.serialCoverage >= 70 ? 'warn' : 'bad'),
         },
       ],
