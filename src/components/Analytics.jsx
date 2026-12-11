@@ -361,18 +361,23 @@ export default function Analytics({ session, language }) {
     const soById = new Map(sos.map((s) => [s.id, s]));
     const soByNo = new Map(sos.map((s) => [s.so_number, s]));
     const leadDays = [];
+    // Order-to-Delivery is measured per DELIVERED note (SO dibuat → SJ delivered).
+    // A DRAFT note has not been delivered, and counting it made "2 SO → 1 SJ"
+    // read like every SO had shipped (QA R4).
     dns.forEach((dn) => {
+      if (String(dn.status || '').toUpperCase() !== 'DELIVERED') return;
       const so = soById.get(dn.so_id) || soByNo.get(dn.so_number);
       const start = so?.created_at || dn.so_date;
-      if (start && dn.created_at) leadDays.push(daysBetween(start, dn.created_at));
+      const end = dn.delivered_at || dn.shipped_at || dn.created_at;
+      if (start && end) leadDays.push(daysBetween(start, end));
     });
-    // No delivery note means no lead time: dividing zero was rendered as
+    // No delivered note means no lead time: dividing zero was rendered as
     // "0 hari · Optimal" (QA F6). Null renders as n/a instead.
-    const orderToDelivery = dns.length === 0
-      ? null
-      : (leadDays.length
-        ? median(leadDays)
-        : median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at))));
+    const orderToDelivery = leadDays.length
+      ? median(leadDays)
+      : (sos.some((s) => s.delivered_at || s.completed_at)
+        ? median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at)))
+        : null);
 
     // Fulfilment is measured on delivery notes, never on the SO status: an SO
     // can be flipped to COMPLETED with nothing shipped, which reported 100%
@@ -631,7 +636,9 @@ export default function Analytics({ session, language }) {
         {
           title: 'Order-to-Delivery',
           value: m.orderToDelivery == null ? '—' : `${fmtNum(m.orderToDelivery)} hari`,
-          sub: m.dnCount === 0 ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur` : `${m.soCount} SO → ${m.dnCount} surat jalan`,
+          sub: m.dnCount === 0
+            ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur`
+            : `Median SO dibuat → SJ DELIVERED · ${m.dnCount} SJ untuk ${m.soCount} SO · ${m.deliveredSOs} SO sudah DELIVERED`,
           level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
         },
         { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? `${m.deliveredSOs} dari ${m.soCount} SO punya SJ DELIVERED (bukan status SO)` : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },

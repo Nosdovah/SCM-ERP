@@ -103,10 +103,11 @@ async function rawCall(path, opts = {}) {
 
 async function expectStatus(path, expected, opts = {}) {
   const res = await fetch(`${BASE_URL}${path}`, { ...opts, headers: authHeaders(opts.headers) });
+  const raw = await res.text();
   if (res.status !== expected) {
-    const body = await res.text();
-    throw new Error(`expected HTTP ${expected}, got ${res.status}: ${body.slice(0, 160)}`);
+    throw new Error(`expected HTTP ${expected}, got ${res.status}: ${raw.slice(0, 160)}`);
   }
+  try { return raw ? JSON.parse(raw) : null; } catch { return null; }
 }
 
 const num0 = (v) => Number(v) || 0;
@@ -527,7 +528,7 @@ async function runSuite() {
       });
     });
 
-    await test('Movement rejects qty 0 and unknown type', async () => {
+    await test('Movement rejects qty 0, negative qty and unknown type', async () => {
       const p = listOf(await request('/v2/master/products'))[0];
       await expectStatus('/v2/inventory/movements', 400, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -537,6 +538,23 @@ async function runSuite() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sku: p.sku, movement_type: 'TELEPORT', qty: 1 })
       });
+    });
+
+    await test('Negative qty is refused, never abs()-ed (QA R1)', async () => {
+      const prod = listOf(await request('/v2/master/products')).find((x) => Number(x.stock) > 1) || listOf(await request('/v2/master/products'))[0];
+      const before = Number(prod.stock) || 0;
+      const inRes = await expectStatus('/v2/inventory/movements', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: prod.sku, movement_type: 'IN', qty: -3 })
+      });
+      if (inRes?.code !== 'MOV_BAD_QTY') throw new Error(`IN -3 answered ${inRes?.code}, expected MOV_BAD_QTY`);
+      const outRes = await expectStatus('/v2/inventory/movements', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: prod.sku, movement_type: 'OUT', qty: -2 })
+      });
+      if (outRes?.code !== 'MOV_BAD_QTY') throw new Error(`OUT -2 answered ${outRes?.code}, expected MOV_BAD_QTY`);
+      const after = listOf(await request('/v2/master/products')).find((x) => x.sku === prod.sku);
+      if (Number(after.stock) !== before) throw new Error(`stock moved on a rejected qty: ${before} -> ${after.stock}`);
     });
 
     await test('Delivery note: DRAFT → SHIPPED moves stock, DELIVERED issues AR from the SJ', async () => {
@@ -611,7 +629,12 @@ async function runSuite() {
       const live = listOf(await request('/v2/scm/purchase-orders'));
       if (live.some((x) => x.id === po.id)) throw new Error('VOID PO still counted in the KPI list');
       const all = listOf(await request('/v2/scm/purchase-orders?include_void=true'));
-      if (!all.some((x) => x.id === po.id)) throw new Error('include_void=true does not return the voided PO');
+      const archived = all.find((x) => x.id === po.id);
+      if (!archived) throw new Error('include_void=true does not return the voided PO');
+      // QA R3: the voided document must stay auditable, not vanish.
+      if (String(archived.status).toUpperCase() !== 'VOID') throw new Error(`archived PO status is ${archived.status}, expected VOID`);
+      if (!archived.voided_at) throw new Error('archived PO has no voided_at timestamp');
+      if (!(Number(archived.total) > 0)) throw new Error('archived PO lost its total');
     });
 
     await test('Supplier on_time_rate persists (PUT whitelist)', async () => {
@@ -688,13 +711,21 @@ async function runSuite() {
       if (!(Number(done.hpp_unit) > 0)) throw new Error('finished good HPP was not rolled up');
 
       const after = listOf(await request('/v2/master/products'));
+      const countedUom = ['UNIT', 'PCS', 'PC', 'EA', 'SET', 'BOX', 'PACK', 'BATCH'];
       (bom.components || []).forEach((c) => {
         const sku = c.component_sku || c.sku;
         const scrap = Number(c.scrap_pct) || 0;
-        const expected = Math.round(Number(c.qty) * (1 + scrap / 100) * 1000) / 1000;
-        const now = Number(after.find((p) => p.sku === sku)?.stock) || 0;
+        const prod = after.find((p) => p.sku === sku);
+        const uom = String(prod?.uom || '').toUpperCase();
+        const counted = !uom || countedUom.includes(uom) || Boolean(prod?.is_serial);
+        const raw = Number(c.qty) * (1 + scrap / 100);
+        // QA R2: counted units are consumed whole (ceil), so stock never ends in
+        // decimals like 7,98 after a 1% scrap allowance.
+        const expected = counted ? Math.ceil(raw) : Math.round(raw * 1000) / 1000;
+        const now = Number(prod?.stock) || 0;
         const used = Math.round((compStock[sku] - now) * 1000) / 1000;
-        if (used !== expected) throw new Error(`component ${sku} consumed ${used}, expected ${expected} (scrap ${scrap}%)`);
+        if (used !== expected) throw new Error(`component ${sku} consumed ${used}, expected ${expected} (scrap ${scrap}%, counted=${counted})`);
+        if (counted && !Number.isInteger(now)) throw new Error(`component ${sku} stock is fractional (${now}) after a counted-unit build`);
       });
       const fgAfter = Number(after.find((p) => p.sku === target)?.stock) || 0;
       if (fgAfter !== fgBefore + 1) throw new Error(`finished good stock ${fgBefore} -> ${fgAfter}, expected +1`);

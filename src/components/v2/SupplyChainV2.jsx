@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   ShoppingCart, Truck, ShieldCheck, AlertTriangle, DollarSign, 
   RotateCcw, Plus, CheckCircle2
@@ -168,12 +168,21 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
   const [qcBusy, setQcBusy] = useState(false);
   const [qcError, setQcError] = useState(null);
   const [grnError, setGrnError] = useState(null);
+  // A voided PO is an audit record, not a deletion (QA R3). The list hides it
+  // by default; this toggle asks the API for the archive (?include_void=true).
+  const [showVoidPOs, setShowVoidPOs] = useState(false);
+  const showVoidRef = useRef(false);
+  const toggleVoidPOs = (next) => {
+    showVoidRef.current = next;
+    setShowVoidPOs(next);
+  };
+  const isVoidRow = (row) => String(row?.status || '').toUpperCase() === 'VOID';
 
   const isId = language === 'id';
   const formatIDR = (val) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val || 0);
   // REST API Mount Fetch + live re-fetch (SSE)
   const loadSCM = () => {
-    apiService.scm.getPurchaseOrders().then(data => {
+    apiService.scm.getPurchaseOrders(showVoidRef.current).then(data => {
       if (data && Array.isArray(data)) {
         setPurchaseOrders(data);
         try { localStorage.setItem('moai_v2_pos', JSON.stringify(data)); } catch (err) { console.debug(err); }
@@ -336,7 +345,7 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
 
       const [grns, pos, prods] = await Promise.all([
         apiService.scm.getGoodsReceipts(),
-        apiService.scm.getPurchaseOrders(),
+        apiService.scm.getPurchaseOrders(showVoidRef.current),
         apiService.masterData.getProducts(),
       ]);
       if (Array.isArray(grns)) setGrnList(grns);
@@ -503,18 +512,32 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                 {isId ? 'Flow #13: PO Intake multi-currency dan integrasi otomatis ke GRN' : 'Flow #13: Multi-currency PO intake & auto GRN generation'}
               </span>
             </div>
-            <button
-              id="btn-create-po"
-              onClick={() => setShowNewPOModal(true)}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '0.5rem',
-                backgroundColor: 'var(--accent-color)', color: '#ffffff',
-                border: 'none', padding: '0.55rem 1.15rem', borderRadius: '0.5rem',
-                fontWeight: '700', fontSize: '0.85rem', cursor: 'pointer'
-              }}
-            >
-              <Plus size={16} /> {isId ? '+ Buat PO Baru' : '+ Create New PO'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.9rem' }}>
+              <label
+                htmlFor="chk-show-void-po"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '600', cursor: 'pointer' }}
+              >
+                <input
+                  id="chk-show-void-po"
+                  type="checkbox"
+                  checked={showVoidPOs}
+                  onChange={(e) => { toggleVoidPOs(e.target.checked); setTimeout(loadSCM, 0); }}
+                />
+                {isId ? 'Tampilkan PO VOID (arsip audit)' : 'Show VOID POs (audit archive)'}
+              </label>
+              <button
+                id="btn-create-po"
+                onClick={() => setShowNewPOModal(true)}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '0.5rem',
+                  backgroundColor: 'var(--accent-color)', color: '#ffffff',
+                  border: 'none', padding: '0.55rem 1.15rem', borderRadius: '0.5rem',
+                  fontWeight: '700', fontSize: '0.85rem', cursor: 'pointer'
+                }}
+              >
+                <Plus size={16} /> {isId ? '+ Buat PO Baru' : '+ Create New PO'}
+              </button>
+            </div>
           </div>
 
           {poSuccessBanner && (
@@ -537,9 +560,11 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                 </tr>
               </thead>
               <tbody>
-                {purchaseOrders.map(po => (
-                  <tr key={po.id} id={`po-row-${po.po_number}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                    <td style={{ padding: '0.75rem 1rem', fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary-color)' }}>
+                {purchaseOrders.filter((po) => showVoidPOs || !isVoidRow(po)).map(po => {
+                  const voided = isVoidRow(po);
+                  return (
+                  <tr key={po.id} id={`po-row-${po.po_number}`} style={{ borderBottom: '1px solid #f1f5f9', backgroundColor: voided ? '#f8fafc' : 'transparent', opacity: voided ? 0.7 : 1 }}>
+                    <td style={{ padding: '0.75rem 1rem', fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary-color)', textDecoration: voided ? 'line-through' : 'none' }}>
                       {po.po_number}
                     </td>
                     <td style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>
@@ -565,26 +590,36 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                     <td style={{ padding: '0.75rem 1rem' }}>
                       <span style={{ 
                         fontSize: '0.75rem', fontWeight: '800', padding: '0.2rem 0.5rem', borderRadius: '0.25rem',
-                        backgroundColor: po.status === 'FULL' ? '#ecfdf5' : po.status === 'APPROVED' ? '#eff6ff' : '#fef3c7',
-                        color: po.status === 'FULL' ? '#047857' : po.status === 'APPROVED' ? '#1d4ed8' : '#b45309'
+                        backgroundColor: voided ? '#f1f5f9' : po.status === 'FULL' ? '#ecfdf5' : po.status === 'APPROVED' ? '#eff6ff' : '#fef3c7',
+                        color: voided ? '#64748b' : po.status === 'FULL' ? '#047857' : po.status === 'APPROVED' ? '#1d4ed8' : '#b45309'
                       }}>
                         {po.status}
                       </span>
+                      {voided && po.voided_at && (
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>voided: {po.voided_at}</div>
+                      )}
                     </td>
                     <td style={{ padding: '0.75rem 1rem' }}>
-                      {po.status === 'APPROVED' && (
-                        <button
-                          id={`btn-receive-po-${po.po_number}`}
-                          onClick={() => { setSelectedPO(po); setShowQCModal(true); }}
-                          style={{ backgroundColor: 'var(--accent-color)', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer' }}
-                        >
-                          Terima & Inspeksi QC
-                        </button>
+                      {voided ? (
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Arsip — tidak bisa diterima</span>
+                      ) : (
+                        <>
+                          {po.status === 'APPROVED' && (
+                            <button
+                              id={`btn-receive-po-${po.po_number}`}
+                              onClick={() => { setSelectedPO(po); setShowQCModal(true); }}
+                              style={{ backgroundColor: 'var(--accent-color)', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer' }}
+                            >
+                              Terima & Inspeksi QC
+                            </button>
+                          )}
+                          <button onClick={() => { if (window.confirm(`Void PO ${po.po_number}?`)) apiService.scm.poCrud.remove(po.id || po.po_number).then(loadSCM); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
+                        </>
                       )}
-                      <button onClick={() => { if (window.confirm(`Void PO ${po.po_number}?`)) apiService.scm.poCrud.remove(po.id || po.po_number).then(loadSCM); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -676,7 +711,7 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
               </select>
               <select value={grnForm.po_number} onChange={e => setGrnForm({ ...grnForm, po_number: e.target.value })} style={{ padding: '0.45rem 0.6rem', borderRadius: '0.375rem', border: '1px solid #cbd5e1', fontSize: '0.85rem', minWidth: '170px', backgroundColor: '#fff' }}>
                 <option value="">— Ref PO (opsional) —</option>
-                {purchaseOrders.map(po => <option key={po.id || po.po_number} value={po.po_number}>{po.po_number}</option>)}
+                {purchaseOrders.filter((po) => !isVoidRow(po)).map(po => <option key={po.id || po.po_number} value={po.po_number}>{po.po_number}</option>)}
               </select>
             </div>
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -787,7 +822,7 @@ export default function SupplyChainV2({ language, activeFeature, onFeatureChange
                   style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', marginTop: '0.25rem' }}
                 >
                   <option value="">— Pilih PO —</option>
-                  {purchaseOrders.map(p => (
+                  {purchaseOrders.filter((p) => !isVoidRow(p)).map(p => (
                     <option key={p.id} value={p.po_number}>{p.po_number} ({p.supplier_name})</option>
                   ))}
                 </select>

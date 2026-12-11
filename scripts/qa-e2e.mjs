@@ -105,11 +105,13 @@ check('double completion refused (409)', asmRepeat.status === 409, `HTTP ${asmRe
 const cpuAfterAsm = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-CPU-01').stock;
 const serials = (await call('/v2/inventory/serials')).json;
 const fgSerials = (Array.isArray(serials) ? serials : []).filter((s) => s.sku === 'E2E-PC-01');
-// Consumption includes the BOM scrap allowance (CPU 1% → 2 × 1.01 = 2.02).
-const cpuExpected = Math.round((cpuBeforeAsm - 2 * 1.01) * 1000) / 1000;
+// Consumption includes the BOM scrap allowance, rounded up for counted units:
+// CPU 1% → ceil(2 × 1.01) = 3 so stock never ends on 2,02 (QA R2).
+const cpuExpected = cpuBeforeAsm - Math.ceil(2 * 1.01);
 check('assembly consumes components (+scrap) + produces FG with one SN per unit',
   fg?.stock === 2 && Math.abs(cpuAfterAsm - cpuExpected) < 0.001 && fgSerials.length === 2,
   `fg=${fg?.stock} cpu ${cpuBeforeAsm}->${cpuAfterAsm} (expected ${cpuExpected}) sn=${fgSerials.length}`);
+check('component stock stays a whole number after a scrap build', Number.isInteger(Number(cpuAfterAsm)), `cpu=${cpuAfterAsm}`);
 
 // 7. SO → SJ → AR
 r = await call('/v2/outbound/sales-orders', { method: 'POST', body: { client_name: 'E2E CLIENT', items: [{ sku: 'E2E-PC-01', qty: 1, unit_price: 6000000 }] } });

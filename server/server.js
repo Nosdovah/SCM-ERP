@@ -1419,6 +1419,15 @@ function liveCompany(arr, req) {
 // ---- document helpers -------------------------------------------------------
 const numOr0 = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const lineQty = (l) => numOr0(l.qty ?? l.qty_ordered ?? l.quantity ?? l.qty_received);
+// Counted units must stay whole: scrap allowances of 0,5% / 1% used to leave
+// 7,98 SSD and 25,98 FAN on hand (QA R2), which breaks opname and serial
+// counting. Measured UoM (KG, M, L …) keep their fractions.
+const COUNTED_UOM = new Set(['UNIT', 'PCS', 'PC', 'EA', 'SET', 'BOX', 'PACK', 'BATCH', 'ROLL', 'BOTTLE', 'JAR']);
+const isCountedUom = (prod) => {
+  const uom = String(prod?.uom || '').toUpperCase();
+  return !uom || COUNTED_UOM.has(uom) || Boolean(prod?.is_serial);
+};
+const wholeIfCounted = (raw, prod) => (isCountedUom(prod) ? Math.ceil(raw) : Math.round(raw * 1000) / 1000);
 const linePrice = (l) => numOr0(l.unit_price ?? l.price ?? l.unit_cost ?? l.cost_price ?? l.cost);
 
 // Documents used to be stored with no total at all, so KPI "Active PO (CapEx)"
@@ -1448,13 +1457,19 @@ function resolveDirection(type, explicit) {
 }
 
 function applyStockMovement({ req, sku, qty, direction, type, note, bin_code, ref_doc, unit_cost, created_by, allow_negative }) {
+  const amount = numOr0(qty);
+  // One choke point for direction arithmetic: a negative or zero quantity is a
+  // client bug, never a reversal. Abs()-ing it flipped the ledger (QA R1).
+  if (!(amount > 0)) {
+    return { error: { status: 400, body: { error: 'qty must be greater than 0', code: 'MOV_BAD_QTY' } } };
+  }
   const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
   if (!prod) return { error: { status: 404, body: { error: `SKU ${sku} not found for this tenant`, code: 'MOV_SKU_NOT_FOUND' } } };
   const stock = numOr0(prod.stock);
-  if (direction === 'OUT' && qty > stock && !allow_negative) {
-    return { error: { status: 409, body: { error: `Insufficient stock for ${sku}: available ${stock}, requested ${qty}`, code: 'MOV_INSUFFICIENT_STOCK', available: stock } } };
+  if (direction === 'OUT' && amount > stock && !allow_negative) {
+    return { error: { status: 409, body: { error: `Insufficient stock for ${sku}: available ${stock}, requested ${amount}`, code: 'MOV_INSUFFICIENT_STOCK', available: stock } } };
   }
-  const signed = direction === 'IN' ? qty : -qty;
+  const signed = direction === 'IN' ? amount : -amount;
   prod.stock = stock + signed;
   const movement = {
     id: `mov-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -1464,7 +1479,7 @@ function applyStockMovement({ req, sku, qty, direction, type, note, bin_code, re
     sku,
     product_name: prod.name,
     qty: signed,
-    qty_abs: qty,
+    qty_abs: amount,
     bin_code: bin_code || prod.bin_code || 'PB-A-1-01',
     ref_doc: ref_doc || null,
     unit_cost: numOr0(unit_cost) || numOr0(prod.cost_price),
@@ -2009,10 +2024,18 @@ app.post('/api/v2/inventory/movements', (req, res) => {
   const b = req.body || {};
   const sku = b.sku || b.product_sku;
   const type = String(b.movement_type || b.type || '').toUpperCase();
-  const qty = Math.abs(numOr0(b.qty));
+  // Never abs() the quantity: IN -3 used to ADD 3 units and OUT -2 REMOVED 2,
+  // i.e. the sign was ignored and the direction alone decided the effect
+  // (QA R1). A negative quantity is a client bug and must be rejected.
+  const qty = numOr0(b.qty);
 
   if (!sku) return res.status(400).json({ error: 'sku is required', code: 'MOV_NO_SKU' });
-  if (!qty) return res.status(400).json({ error: 'qty must be greater than 0', code: 'MOV_BAD_QTY' });
+  if (!(qty > 0)) {
+    return res.status(400).json({
+      error: 'qty must be greater than 0 — send a positive quantity and let movement_type decide the direction',
+      code: 'MOV_BAD_QTY'
+    });
+  }
   const direction = resolveDirection(type, b.direction);
   if (!direction) {
     return res.status(400).json({
@@ -2383,6 +2406,13 @@ app.post('/api/v2/scm/purchase-orders', (req, res) => {
   }
   if (!b.supplier_name && !b.supplier) {
     return res.status(400).json({ error: 'Purchase order requires a supplier', code: 'PO_NO_SUPPLIER' });
+  }
+  const badLine = items.find((l) => lineQty(l) <= 0);
+  if (badLine) {
+    return res.status(400).json({
+      error: `qty for ${badLine.sku || badLine.product_sku || '(no sku)'} must be greater than 0`,
+      code: 'PO_LINE_BAD_QTY'
+    });
   }
   const total = docTotal(items, (l) => numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.cost_price));
   if (!(total > 0)) {
@@ -2834,19 +2864,26 @@ app.post('/api/v2/assembly/orders', (req, res) => {
   if (!bom) return res.status(400).json({ error: 'No BOM recipe defined. Create one first.' });
   const outputSku = bom.output_sku || bom.target_sku;
   const outputProduct = v2Products.find(p => p.sku === outputSku);
-  const materialCost = (bom.components || []).reduce((acc, c) => {
-    const compProd = v2Products.find(p => p.sku === (c.component_sku || c.sku));
+  const materialTotal = (bom.components || []).reduce((acc, c) => {
+    const compProd = v2Products.find(p => p.sku === (c.component_sku || c.sku) && visibleTo(p, req));
     const cost = Number(c.cost ?? compProd?.cost_price ?? 0) || 0;
-    return acc + cost * (Number(c.qty) || 0);
+    // Preview must match what /complete will consume: scrap allowance included
+    // and rounded up for counted units (QA R2).
+    const raw = (Number(c.qty) || 0) * (1 + (Number(c.scrap_pct) || 0) / 100) * qty;
+    return acc + cost * wholeIfCounted(raw, compProd);
   }, 0);
-  const totalUnitHPP = materialCost + (Number(bom.labor_cost) || 0) + (Number(bom.overhead_cost) || 0);
+  const totalUnitHPP = materialTotal / qty + (Number(bom.labor_cost) || 0) + (Number(bom.overhead_cost) || 0);
 
-  // Refuse to issue an order the warehouse cannot fulfil.
+  // Refuse to issue an order the warehouse cannot fulfil. Availability is
+  // checked against the same scrap-inclusive, whole-unit quantity that
+  // /complete will consume, so an order can't pass here and 409 later.
   const shortages = (bom.components || [])
     .map((c) => {
       const sku = c.component_sku || c.sku;
-      const need = (Number(c.qty) || 0) * qty;
-      const have = numOr0(v2Products.find((p) => p.sku === sku && visibleTo(p, req))?.stock);
+      const compProd = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+      const raw = (Number(c.qty) || 0) * (1 + (Number(c.scrap_pct) || 0) / 100) * qty;
+      const need = wholeIfCounted(raw, compProd);
+      const have = numOr0(compProd?.stock);
       return need > have ? { sku, need, have } : null;
     })
     .filter(Boolean);
@@ -2866,7 +2903,7 @@ app.post('/api/v2/assembly/orders', (req, res) => {
     created_by: req.body.created_by || 'Bambang Assembly',
     completed_at: null,
     serial_generated: null,
-    total_cost: totalUnitHPP * qty,
+    total_cost: Math.round(materialTotal + ((Number(bom.labor_cost) || 0) + (Number(bom.overhead_cost) || 0)) * qty),
     note: req.body.note || ''
   };
 
@@ -2893,14 +2930,20 @@ function completeAssemblyOrder(req, res) {
   const bom = findBOM(order.sku, req) || findBOM(order.target_sku, req);
   if (!bom) return res.status(400).json({ error: `No BOM recipe defined for ${order.sku}`, code: 'ASM_NO_BOM' });
 
+  // Scrap must not turn unit stock into decimals (QA R2): 2 × 1.01 left SSD at
+  // 7,98 units, which breaks opname and serial counting. For counted units the
+  // allowance rounds up to a whole piece; only measured UoM keep fractions.
   const components = (bom.components || []).map((c) => {
     const sku = c.component_sku || c.sku;
     const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
     const perUnit = numOr0(c.qty) * (1 + numOr0(c.scrap_pct) / 100);
+    const raw = perUnit * qty;
+    const counted = isCountedUom(prod);
     return {
       sku,
       per_unit: perUnit,
-      need: Math.round(perUnit * qty * 1000) / 1000,
+      need: wholeIfCounted(raw, prod),
+      counted,
       prod,
       cost: numOr0(c.cost) || numOr0(prod?.cost_price)
     };
@@ -3112,6 +3155,13 @@ app.post('/api/v2/outbound/sales-orders', (req, res) => {
   }
   if (!b.client_name && !b.client && !b.customer_name) {
     return res.status(400).json({ error: 'Sales order requires a client', code: 'SO_NO_CLIENT' });
+  }
+  const badSoLine = items.find((l) => lineQty(l) <= 0);
+  if (badSoLine) {
+    return res.status(400).json({
+      error: `qty for ${badSoLine.sku || badSoLine.product_sku || '(no sku)'} must be greater than 0`,
+      code: 'SO_LINE_BAD_QTY'
+    });
   }
   const total = docTotal(items, (l) => numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.unit_price));
   if (!(total > 0)) {
