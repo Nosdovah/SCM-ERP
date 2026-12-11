@@ -9,6 +9,15 @@ import { apiService } from '../../services/apiService';
 import { useLiveData } from '../../hooks/useLiveData';
 
 export default function OutboundV2({ language, activeFeature, onFeatureChange }) {
+  const operatorName = (() => {
+    try {
+      const s = JSON.parse(localStorage.getItem('moai_auth_session') || '{}');
+      const u = s.user || s;
+      return u.name || u.full_name || u.email || 'operator';
+    } catch (err) {
+      return 'operator';
+    }
+  })();
   const [localTab, setLocalTab] = useState('orders'); // 'orders' | 'picking' | 'packing' | 'surat_jalan'
   const activeTab = activeFeature || localTab;
   const [pickTasks, setPickTasks] = useState([]);
@@ -17,11 +26,29 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
     e.preventDefault();
     apiService.outbound.createPickTask({
       order_id: pickForm.order_id, product_sku: pickForm.product_sku.trim(),
-      product_name: pickForm.product_name, qty: Number(pickForm.qty) || 0, bin_code: pickForm.bin_code
+      product_name: pickForm.product_name, qty: Number(pickForm.qty) || 0, bin_code: pickForm.bin_code,
+      // Without an operator the productivity KPI has nobody to attribute to.
+      picked_by: operatorName
     }).then(r => { if (r?.pick_task) setPickTasks(prev => [r.pick_task, ...prev]); });
     setPickForm({ order_id: '', product_sku: '', product_name: '', qty: 1, bin_code: '' });
   };
   useEffect(() => { apiService.outbound.getPickTasks().then(d => { if (Array.isArray(d)) setPickTasks(d); }); }, []);
+  // Packing history is server state, not a client-only list.
+  useEffect(() => {
+    apiService.outbound.getPackTasks().then(d => {
+      if (!Array.isArray(d)) return;
+      setPackedOrders(d.map((row) => ({
+        id: row.id,
+        pack_no: row.pack_number,
+        so_number: row.so_number || '',
+        client: row.client_name || '',
+        items: row.items_summary || '',
+        box_count: row.packed_boxes ?? row.box_count,
+        weight_kg: row.total_weight_kg,
+        status: row.status,
+      })));
+    });
+  }, []);
 
   // Dynamic Sales Orders backed by localStorage
   const [salesOrders, setSalesOrders] = useState(() => {
@@ -65,6 +92,8 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
   const [showSJModal, setShowSJModal] = useState(false);
   const [selectedSO, setSelectedSO] = useState(null);
   const [sjSuccessBanner, setSjSuccessBanner] = useState(null);
+  const [sjError, setSjError] = useState(null);
+  const [sjBusy, setSjBusy] = useState(false);
   const [sjForm, setSjForm] = useState({ 
     driver_name: '', 
     vehicle_no: '', 
@@ -161,89 +190,109 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
     }, 400);
   };
 
-  const handleExecutePacking = (e) => {
+  // Packing used to fabricate the client, the items and the pack number from a
+  // hardcoded SO-2026-0103 / "Diskominfo" branch, then push it to the screen
+  // before the API answered. The pack now derives from the selected SO and the
+  // operator, and the row comes back from the server (QA run 3 §6).
+  const handleExecutePacking = async (e) => {
     e.preventDefault();
-    const newPack = {
-      id: `pack-${Date.now()}`,
-      pack_no: `PACK-2026-00${packedOrders.length + 53}`,
-      so_number: currentPackForm.so_number,
-      client: currentPackForm.so_number === 'SO-2026-0103' ? 'Toko Jaya Makmur Komputer' : 'Diskominfo Pemprov DKI Jakarta',
-      items: currentPackForm.so_number === 'SO-2026-0103' ? '2x AMD Ryzen 7 7800X3D, 5x Kingston DDR5 32GB' : '10x Lenovo ThinkPad E14 Gen 5',
-      box_count: currentPackForm.box_count,
-      weight_kg: currentPackForm.weight_kg,
-      status: 'PACKED'
-    };
-    setPackedOrders([newPack, ...packedOrders]);
-    apiService.outbound.createPackTask(newPack);
-    setPackSuccessMsg(isId ? `Paket ${newPack.pack_no} (${newPack.so_number}) berhasil disegel & siap kirim!` : `Package ${newPack.pack_no} sealed & ready to ship!`);
+    const so = salesOrders.find(s => s.so_number === currentPackForm.so_number);
+    if (!so) {
+      setPackSuccessMsg(isId ? 'Pilih Sales Order yang akan dipacking terlebih dahulu.' : 'Choose a sales order first.');
+      return;
+    }
+    const boxes = Number(currentPackForm.box_count) || 1;
+    const itemsSummary = (so.items || []).map(i => `${i.qty}x ${i.name || i.product_name || i.sku}`).join(', ');
+    try {
+      const res = await apiService.outbound.createPackTask({
+        so_number: so.so_number,
+        client_name: so.client_name,
+        items_summary: itemsSummary,
+        box_count: boxes,
+        packed_boxes: boxes,
+        total_weight_kg: Number(currentPackForm.weight_kg) || 0,
+        packed_by: operatorName,
+        status: 'COMPLETED'
+      });
+      // The endpoint answers with the pack row itself (no wrapper key).
+      const row = res && (res.pack_task || res.pack || res);
+      if (!row || !row.pack_number) throw new Error('Server tidak mengembalikan data packing');
+      setPackedOrders(prev => [{
+        id: row.id,
+        pack_no: row.pack_number,
+        so_number: row.so_number || so.so_number,
+        client: row.client_name || so.client_name,
+        items: row.items_summary || itemsSummary,
+        box_count: row.box_count,
+        weight_kg: row.total_weight_kg,
+        status: row.status
+      }, ...prev]);
+      setPackSuccessMsg(isId
+        ? `Paket ${row.pack_number} (${so.so_number}) berhasil disegel oleh ${row.packed_by || operatorName} — tercatat di worker-performance.`
+        : `Package ${row.pack_number} sealed by ${row.packed_by || operatorName}.`);
+    } catch (err) {
+      setPackSuccessMsg(`${isId ? 'Gagal menyimpan packing' : 'Packing failed'}: ${err.message}`);
+    }
   };
 
-  // Flow #15 Surat Jalan & Auto-draft Invoice Handler
-  const handleCreateSJ = (e) => {
+  // Flow #15 is server-driven. The old handler invented an SJ number, pushed a
+  // SHIPPED row into localStorage and announced "GI posted / AR drafted" without
+  // calling the API, so stock never moved and Finance never saw an invoice
+  // (QA run 3 §3.1). Every step now posts to the state machine and reloads.
+  const handleCreateSJ = async (e) => {
     e.preventDefault();
     if (!selectedSO) return;
-
-    // 1. Update SO Status to SHIPPED
-    const updatedSOs = salesOrders.map(s => s.id === selectedSO.id ? { ...s, status: 'SHIPPED' } : s);
-    setSalesOrders(updatedSOs);
+    setSjBusy(true);
+    setSjError(null);
     try {
-      localStorage.setItem('moai_v2_sales_orders', JSON.stringify(updatedSOs));
+      const res = await apiService.outbound.createDeliveryNote({
+        so_id: selectedSO.id,
+        so_number: selectedSO.so_number,
+        driver_name: sjForm.driver_name,
+        vehicle_no: sjForm.vehicle_no,
+        note: sjForm.note
+      });
+      const sj = res && res.delivery_note;
+      if (!sj) throw new Error('Server tidak mengembalikan surat jalan');
+      setSjSuccessBanner(
+        isId
+          ? `Surat Jalan ${sj.sj_number} dibuat (DRAFT). Stok belum berkurang — klik “Kirim (GI)” untuk mengeluarkan barang.`
+          : `Delivery note ${sj.sj_number} created (DRAFT). Stock is unchanged until you ship it.`
+      );
+      setShowSJModal(false);
+      setSjForm({ driver_name: '', vehicle_no: '', note: '' });
+      loadOutbound();
     } catch (err) {
-      console.error('Failed to save SO to localStorage', err);
+      setSjError(err.message);
+    } finally {
+      setSjBusy(false);
     }
+  };
 
-    // 2. Generate and prepend Delivery Note
-    const nextSjNumber = `SJ-2026-${String(deliveryNotes.length + 90).padStart(4, '0')}`;
-    const itemsSummary = selectedSO.items && selectedSO.items.length > 0
-      ? selectedSO.items.map(it => `${it.qty}x ${it.name}`).join(', ')
-      : '1x Paket Pesanan';
-
-    const newSJ = {
-      id: `dn-${Date.now()}`,
-      sj_number: nextSjNumber,
-      so_number: selectedSO.so_number,
-      client_name: selectedSO.client_name,
-      driver_name: sjForm.driver_name,
-      vehicle_no: sjForm.vehicle_no,
-      status: 'SHIPPED',
-      items_summary: itemsSummary,
-      delivered_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
-      note: sjForm.note || 'Pengiriman dalam proses / keluar gudang'
-    };
-
-    const updatedSJs = [newSJ, ...deliveryNotes];
-    setDeliveryNotes(updatedSJs);
-    const dnPromise = apiService.outbound.createDeliveryNote({ so_id: selectedSO.id, driver_name: sjForm.driver_name, vehicle_no: sjForm.vehicle_no, note: sjForm.note });
+  const advanceSJ = async (dn, action) => {
+    setSjBusy(true);
+    setSjError(null);
     try {
-      localStorage.setItem('moai_v2_delivery_notes', JSON.stringify(updatedSJs));
+      const fn = action === 'ship'
+        ? apiService.outbound.shipDeliveryNote
+        : action === 'deliver'
+          ? apiService.outbound.deliverDeliveryNote
+          : apiService.outbound.pickDeliveryNote;
+      const res = await fn(dn.id);
+      const inv = res && res.invoice;
+      setSjSuccessBanner(
+        action === 'ship'
+          ? `${dn.sj_number} SHIPPED — ${(res && res.movements ? res.movements.length : 0)} movement GI tercatat, stok berkurang.`
+          : action === 'deliver'
+            ? `${dn.sj_number} DELIVERED — ${inv ? `${inv.inv_no} terbit (Rp ${Number(inv.amount || 0).toLocaleString('id-ID')})` : 'AR sudah ada sebelumnya'}.`
+            : `${dn.sj_number} PICKED — belum ada pergerakan stok.`
+      );
+      loadOutbound();
     } catch (err) {
-      console.error('Failed to save Delivery Note to localStorage', err);
+      setSjError(`${dn.sj_number}: ${err.message}`);
+    } finally {
+      setSjBusy(false);
     }
-
-    // 3. The AR invoice is drafted server-side (single source of truth). Mirror
-    //    the server's invoice locally once it confirms, so the invoice number
-    //    shown in Finance matches the database instead of a client-only guess.
-    dnPromise.then(result => {
-      const invoice = result && result.invoice;
-      if (!invoice) {
-        console.warn('[Outbound] delivery note not persisted — AR invoice not drafted');
-        return;
-      }
-      try {
-        const rawInvoices = localStorage.getItem('moai_v2_ar_invoices');
-        const invoices = rawInvoices ? JSON.parse(rawInvoices) : initialArInvoices;
-        localStorage.setItem('moai_v2_ar_invoices', JSON.stringify([invoice, ...invoices]));
-      } catch (err) {
-        console.error('Failed to cache auto-draft invoice', err);
-      }
-    });
-
-    setSjSuccessBanner(
-      isId
-        ? `Surat Jalan ${nextSjNumber} resmi diterbitkan! Movement GI (-) dicatat dan Draf Faktur Piutang (AR) otomatis terbit ke Finance.`
-        : `Delivery Note ${nextSjNumber} issued! GI (-) movement posted and draft AR invoice created.`
-    );
-    setShowSJModal(false);
   };
 
   return (
@@ -303,6 +352,22 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
       {/* ========================================================================= */}
       {/* TAB 1: SALES ORDERS (ORDER INTAKE - FLOW #13) */}
       {/* ========================================================================= */}
+      {/* Delivery-note feedback lives outside the tabs: an error raised while
+          working in the Delivery Notes tab used to be invisible (silent fail). */}
+      {sjSuccessBanner && (
+        <div id="sj-success-banner" style={{ backgroundColor: '#eff6ff', border: '1px solid #bfdbfe', padding: '0.85rem 1.25rem', borderRadius: '0.5rem', color: '#1e40af', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.875rem', fontWeight: '600' }}>
+          <CheckCircle2 size={18} />
+          <span>{sjSuccessBanner}</span>
+        </div>
+      )}
+
+      {sjError && (
+        <div id="sj-error" style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', padding: '0.85rem 1.25rem', borderRadius: '0.5rem', color: '#b91c1c', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.875rem', fontWeight: '600' }}>
+          <span>{sjError}</span>
+          <button onClick={() => setSjError(null)} style={{ background: 'none', border: 'none', color: '#b91c1c', cursor: 'pointer', fontWeight: '700' }}>×</button>
+        </div>
+      )}
+
       {activeTab === 'orders' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           {/* Header Action Bar */}
@@ -336,12 +401,7 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
             </div>
           )}
 
-          {sjSuccessBanner && (
-            <div id="sj-success-banner" style={{ backgroundColor: '#eff6ff', border: '1px solid #bfdbfe', padding: '0.85rem 1.25rem', borderRadius: '0.5rem', color: '#1e40af', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.875rem', fontWeight: '600' }}>
-              <CheckCircle2 size={18} />
-              <span>{sjSuccessBanner}</span>
-            </div>
-          )}
+
 
           <div style={{ backgroundColor: '#ffffff', borderRadius: '0.75rem', border: '1px solid var(--border-color)', overflow: 'hidden' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.85rem' }}>
@@ -366,7 +426,7 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
                       {so.client_name}
                       {so.items && so.items.length > 0 && (
                         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 'normal' }}>
-                          {so.items.map(it => `${it.qty}x ${it.name}`).join(', ')}
+                          {so.items.map(it => `${it.qty}x ${it.name || it.product_name || it.sku}`).join(', ')}
                         </div>
                       )}
                     </td>
@@ -393,21 +453,36 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
                       </span>
                     </td>
                     <td style={{ padding: '0.75rem 1rem' }}>
-                      {(so.status === 'PICKING' || so.status === 'ALLOCATED') ? (
-                        <div style={{ display: 'flex', gap: '0.35rem' }}>
-                          <button
-                            id={`btn-issue-sj-${so.so_number}`}
-                            onClick={() => { setSelectedSO(so); setShowSJModal(true); }}
-                            style={{ backgroundColor: 'var(--accent-color)', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer' }}
-                          >
-                            Terbitkan Surat Jalan
-                          </button>
-                        </div>
-                      ) : (
-                        <span style={{ fontSize: '0.75rem', color: '#047857', fontWeight: '700' }}>
-                          ✓ Selesai / Terkirim
-                        </span>
-                      )}
+                      {(() => {
+                        // The label used to read "✓ Selesai / Terkirim" for any
+                        // status that was not PICKING/ALLOCATED — including a
+                        // CONFIRMED order with no delivery note at all.
+                        const sj = deliveryNotes.find(d => d.so_number === so.so_number && String(d.status || '').toUpperCase() !== 'VOID');
+                        const canIssue = !sj && ['DRAFT', 'CONFIRMED', 'PICKING', 'ALLOCATED'].includes(String(so.status || '').toUpperCase());
+                        if (canIssue) {
+                          return (
+                            <button
+                              id={`btn-issue-sj-${so.so_number}`}
+                              onClick={() => { setSelectedSO(so); setShowSJModal(true); }}
+                              style={{ backgroundColor: 'var(--accent-color)', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer' }}
+                            >
+                              Terbitkan Surat Jalan
+                            </button>
+                          );
+                        }
+                        const label = !sj
+                          ? 'Belum ada surat jalan'
+                          : sj.status === 'DELIVERED'
+                            ? `✓ Terkirim & ditagih (${sj.sj_number})`
+                            : sj.status === 'SHIPPED'
+                              ? `SJ ${sj.sj_number} terkirim — belum delivered`
+                              : `SJ ${sj.sj_number} ${sj.status}`;
+                        return (
+                          <span style={{ fontSize: '0.75rem', color: sj && sj.status === 'DELIVERED' ? '#047857' : '#b45309', fontWeight: '700' }}>
+                            {label}
+                          </span>
+                        );
+                      })()}
                       <button onClick={() => { if (window.confirm(`Void SO ${so.so_number}?`)) apiService.outbound.soCrud.remove(so.id || so.so_number).then(loadOutbound); }} style={{ display: 'block', marginTop: '0.3rem', background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
                     </td>
                   </tr>
@@ -625,7 +700,7 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
       {activeTab === 'surat_jalan' && (
         <div style={{ backgroundColor: '#ffffff', borderRadius: '0.75rem', border: '1px solid var(--border-color)', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <div style={{ backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', padding: '1rem', borderRadius: '0.5rem', color: '#047857', fontSize: '0.85rem' }}>
-            <strong>Aturan Bisnis Flow #15:</strong> Penerbitan Surat Jalan (Delivery Note) adalah satu-satunya pemicu resmi pengeluaran stok <strong>GI (Goods Issue)</strong> dari ledger. Dokumen ini juga otomatis menerbitkan draf Invoice (Faktur Piutang AR) ke modul Finance.
+            <strong>Aturan Bisnis Flow #15:</strong> Surat Jalan dibuat sebagai <strong>DRAFT</strong> (stok belum berubah). Klik <strong>Kirim (GI)</strong> untuk mencatat pengeluaran stok resmi <em>GI (Goods Issue)</em>, lalu <strong>Tandai Delivered</strong> untuk menerbitkan Invoice Piutang (AR) dari nilai surat jalan — itulah saat pendapatan diakui.
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -649,7 +724,7 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
                       {dn.status}
                     </span>
                     <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                      Tgl: {dn.delivered_at}
+                      Tgl: {dn.delivered_at || dn.shipped_at || dn.created_at || '—'}
                     </span>
                   </div>
                   <div style={{ fontWeight: '700', fontSize: '1.05rem', marginTop: '0.35rem', color: 'var(--primary-color)' }}>
@@ -659,16 +734,28 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
                     Klien: <strong>{dn.client_name}</strong> · Pengemudi: <strong>{dn.driver_name}</strong> ({dn.vehicle_no})
                   </div>
                   <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                    Barang: {dn.items_summary}
+                    Barang: {(dn.items || []).length
+                      ? dn.items.map(it => `${it.qty}x ${it.product_name || it.sku}`).join(', ')
+                      : (dn.items_summary || '—')}
+                    {dn.total ? ` · Rp ${Number(dn.total).toLocaleString('id-ID')}` : ''}
                   </div>
                 </div>
 
                 <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                  <div style={{ fontSize: '0.8rem', color: '#047857', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '0.25rem', justifyContent: 'flex-end' }}>
-                    <Receipt size={14} /> Draf AR Invoice Terhubung
+                  <div style={{ fontSize: '0.8rem', color: dn.status === 'DELIVERED' ? '#047857' : 'var(--text-muted)', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '0.25rem', justifyContent: 'flex-end' }}>
+                    <Receipt size={14} />
+                    {dn.status === 'DELIVERED' ? 'AR invoice terbit' : dn.status === 'SHIPPED' ? 'GI tercatat · AR menunggu delivered' : 'Belum ada GI / AR'}
                   </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                    Ledger: Movement GI (-) Tercatat
+                  <div style={{ display: 'flex', gap: '0.35rem', justifyContent: 'flex-end' }}>
+                    {(dn.status === 'DRAFT' || !dn.status) && (
+                      <button id={`btn-sj-ship-${dn.sj_number}`} disabled={sjBusy} onClick={() => advanceSJ(dn, 'ship')} style={{ backgroundColor: '#1d4ed8', color: '#fff', border: 'none', borderRadius: '0.375rem', padding: '0.3rem 0.6rem', fontSize: '0.75rem', fontWeight: '700', cursor: sjBusy ? 'wait' : 'pointer' }}>Kirim (GI)</button>
+                    )}
+                    {dn.status === 'PICKED' && (
+                      <button id={`btn-sj-ship-${dn.sj_number}`} disabled={sjBusy} onClick={() => advanceSJ(dn, 'ship')} style={{ backgroundColor: '#1d4ed8', color: '#fff', border: 'none', borderRadius: '0.375rem', padding: '0.3rem 0.6rem', fontSize: '0.75rem', fontWeight: '700', cursor: sjBusy ? 'wait' : 'pointer' }}>Kirim (GI)</button>
+                    )}
+                    {dn.status === 'SHIPPED' && (
+                      <button id={`btn-sj-deliver-${dn.sj_number}`} disabled={sjBusy} onClick={() => advanceSJ(dn, 'deliver')} style={{ backgroundColor: '#047857', color: '#fff', border: 'none', borderRadius: '0.375rem', padding: '0.3rem 0.6rem', fontSize: '0.75rem', fontWeight: '700', cursor: sjBusy ? 'wait' : 'pointer' }}>Tandai Delivered (AR)</button>
+                    )}
                   </div>
                   <button onClick={() => { if (window.confirm(`Void SJ ${dn.sj_number}?`)) apiService.outbound.dnCrud.remove(dn.id).then(loadOutbound); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
                 </div>
@@ -814,9 +901,15 @@ export default function OutboundV2({ language, activeFeature, onFeatureChange })
                 Konfirmasi ini akan memicu posting mutasi <strong>GI (-)</strong> pada stock movements, sinkronisasi ke tabel Delivery Notes, dan auto-draft Faktur Piutang (AR) ke Finance.
               </div>
 
+              {sjError && (
+                <div id="sj-modal-error" style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', padding: '0.6rem 0.75rem', borderRadius: '0.375rem', color: '#b91c1c', fontSize: '0.8rem', fontWeight: '600' }}>
+                  {sjError}
+                </div>
+              )}
+
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
-                <button type="button" onClick={() => setShowSJModal(false)} style={{ padding: '0.5rem 1rem', border: '1px solid var(--border-color)', borderRadius: '0.375rem', backgroundColor: 'transparent', cursor: 'pointer' }}>Batal</button>
-                <button id="btn-confirm-sj" type="submit" style={{ padding: '0.5rem 1.25rem', border: 'none', borderRadius: '0.375rem', backgroundColor: 'var(--accent-color)', color: '#ffffff', fontWeight: '600', cursor: 'pointer' }}>Konfirmasi & Terbitkan</button>
+                <button type="button" onClick={() => { setShowSJModal(false); setSjError(null); }} style={{ padding: '0.5rem 1rem', border: '1px solid var(--border-color)', borderRadius: '0.375rem', backgroundColor: 'transparent', cursor: 'pointer' }}>Batal</button>
+                <button id="btn-confirm-sj" type="submit" disabled={sjBusy} style={{ padding: '0.5rem 1.25rem', border: 'none', borderRadius: '0.375rem', backgroundColor: 'var(--accent-color)', color: '#ffffff', fontWeight: '600', cursor: sjBusy ? 'wait' : 'pointer' }}>{sjBusy ? 'Memproses…' : 'Konfirmasi & Terbitkan'}</button>
               </div>
             </form>
           </div>

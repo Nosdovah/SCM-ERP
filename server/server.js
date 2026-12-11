@@ -1812,8 +1812,9 @@ function registerMasterEntityCrud(cfg) {
 // module + feature has a full create/read/update/delete surface. Identity keys
 // are never overwritten on update. Transactions void (status=VOID) rather than
 // hard-delete so the ledger keeps its audit trail ("saldo ⇄ mutasi").
-function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true }) {
+function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, guard }) {
   const findOne = (id) => arr.find(x => idKeys.some(k => String(x[k]) === String(id)));
+  const entity = route.replace('/api/v2/', '').replace(/\//g, '_');
 
   app.put(`${route}/:id`, (req, res) => {
     if (!editable) return res.status(405).json({ error: 'This collection is not editable' });
@@ -1822,7 +1823,14 @@ function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true }
     const body = { ...(req.body || {}) };
     idKeys.forEach((k) => delete body[k]);
     ['id', 'created_at'].forEach((k) => delete body[k]);
+    // A guard keeps state machines in one place: PUT must not be able to skip
+    // them (QA 4.3 SO status, 4.4 QC result).
+    if (typeof guard === 'function') {
+      const blocked = guard(req, cur, body);
+      if (blocked) return res.status(blocked.status).json(blocked.body);
+    }
     Object.assign(cur, body, { updated_at: new Date().toISOString() });
+    audit(req, 'UPDATE', entity, { id: findOne(req.params.id)?.[idKeys[0]], fields: Object.keys(body) });
     res.json(cur);
   });
 
@@ -1831,10 +1839,12 @@ function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true }
     if (idx === -1) return res.status(404).json({ error: 'Not found' });
     const hard = String(req.query.hard || '').toLowerCase() === 'true';
     if (hard) {
-      arr.splice(idx, 1);
-      return res.json({ deleted: true, hard: true, id: req.params.id });
+      const [removed] = arr.splice(idx, 1);
+      audit(req, 'DELETE_HARD', entity, { id: req.params.id });
+      return res.json({ deleted: true, hard: true, id: req.params.id, row: removed });
     }
     Object.assign(arr[idx], { status: 'VOID', voided_at: new Date().toISOString() });
+    audit(req, 'VOID', entity, { id: req.params.id });
     res.json({ ...arr[idx], voided: true });
   });
 }
@@ -2097,8 +2107,47 @@ app.get('/api/v2/inventory/serials/:serial_no', (req, res) => {
   });
 });
 
+// A serial is born from a document that actually moved stock (GRN release,
+// assembly completion, goods receipt), never from a free-form POST (QA 4.5).
 app.post('/api/v2/inventory/serials', (req, res) => {
-  const newSN = { id: `sn-${Date.now()}`, ...req.body, created_at: new Date().toISOString() };
+  const b = req.body || {};
+  const sku = b.sku || b.product_sku;
+  const serialNo = b.serial_no || b.serial || b.sn;
+  if (!sku || !serialNo) {
+    return res.status(400).json({ error: 'sku and serial_no are required', code: 'SN_MISSING_FIELDS' });
+  }
+  const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+  if (!prod) return res.status(404).json({ error: `SKU ${sku} not found for this tenant`, code: 'SN_SKU_NOT_FOUND' });
+
+  const ref = b.ref_doc || b.ref_number;
+  if (!ref) {
+    return res.status(400).json({
+      error: 'ref_doc is required — a serial must be traceable to a goods receipt, assembly order or delivery note',
+      code: 'SN_NO_REF'
+    });
+  }
+  const refDoc = String(ref).toUpperCase();
+  const knownRef = v2GRNList.some((g) => String(g.gr_number).toUpperCase() === refDoc)
+    || v2AssemblyOrders.some((o) => String(o.assembly_number).toUpperCase() === refDoc)
+    || v2DeliveryNotes.some((d) => String(d.sj_number).toUpperCase() === refDoc)
+    || v2PurchaseOrders.some((p) => String(p.po_number).toUpperCase() === refDoc);
+  if (!knownRef) {
+    return res.status(404).json({ error: `ref_doc ${ref} does not match any GRN, assembly order or delivery note`, code: 'SN_BAD_REF' });
+  }
+  if (v2Serials.some((s) => visibleTo(s, req) && String(s.serial_no).toUpperCase() === String(serialNo).toUpperCase())) {
+    return res.status(409).json({ error: `Serial ${serialNo} already exists`, code: 'SN_DUPLICATE' });
+  }
+
+  const newSN = {
+    id: `sn-${Date.now()}`,
+    ...b,
+    sku,
+    serial_no: serialNo,
+    status: b.status || 'IN_STOCK',
+    ref_doc: ref,
+    bin_code: b.bin_code || prod.bin_code || 'PB-A-1-01',
+    created_at: new Date().toISOString()
+  };
   v2Serials.unshift(stampRow(newSN, req));
   res.status(201).json(newSN);
 });
@@ -2452,6 +2501,9 @@ app.post('/api/v2/scm/goods-receipts', (req, res) => {
     po_number: po?.po_number || poNumber,
     po_id: po?.id || null,
     supplier_name: b.supplier_name || po?.supplier_name || null,
+    // Body first, computed fields last: a payload carrying total: 0 used to
+    // overwrite the server-side total and the document read Rp 0 (QA 2.1).
+    ...b,
     status: 'PENDING_QC',
     bin_code: b.bin_code || 'QC-IN-01',
     received_at: new Date().toISOString(),
@@ -2462,17 +2514,7 @@ app.post('/api/v2/scm/goods-receipts', (req, res) => {
       unit_cost: unitOf(l)
     })),
     total,
-    total_amount: total,
-    ...b,
-    items: items.map((l) => ({
-      sku: l.sku || l.product_sku,
-      name: l.name || l.product_name || v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.name,
-      qty: lineQty(l),
-      unit_cost: unitOf(l)
-    })),
-    total,
-    total_amount: total,
-    status: 'PENDING_QC'
+    total_amount: total
   };
   v2GRNList.unshift(newGR);
 
@@ -2832,43 +2874,83 @@ app.post('/api/v2/assembly/orders', (req, res) => {
   res.status(201).json(newOrder);
 });
 
-app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
-  const order = v2AssemblyOrders.find(o => o.id === req.params.id);
-  if (!order) return res.status(404).json({ error: 'Assembly order not found' });
+// POST and PATCH both complete an order: the bundle called POST and got 404
+// while the server only exposed PATCH (QA 3.2). Completion now consumes the
+// components per BOM (with scrap), books the finished good at the rolled-up HPP
+// and creates one serial per built unit.
+function completeAssemblyOrder(req, res) {
+  const order = v2AssemblyOrders.find((o) => o.id === req.params.id && visibleTo(o, req));
+  if (!order) return res.status(404).json({ error: 'Assembly order not found', code: 'ASM_NOT_FOUND' });
+  if (String(order.status || '').toUpperCase() === 'COMPLETED') {
+    return res.status(409).json({ error: `${order.assembly_number} is already completed`, code: 'ASM_ALREADY_COMPLETED' });
+  }
 
-  const generatedSN = `SN-ARES-PC-${Math.floor(1000 + Math.random() * 9000)}`;
-  order.status = 'COMPLETED';
-  order.completed_at = new Date().toISOString().replace('T', ' ').substring(0, 16);
-  order.serial_generated = generatedSN;
+  // qty_to_build is the stored quantity; the body can only confirm it, never
+  // shrink it (a "build 2" order was completed as 1 because the body said 1).
+  const qty = numOr0(order.qty_to_build ?? order.qty) || numOr0(req.body?.qty_to_build ?? req.body?.qty);
+  if (!(qty > 0)) return res.status(400).json({ error: 'qty_to_build must be greater than 0', code: 'ASM_BAD_QTY' });
 
+  const bom = findBOM(order.sku, req) || findBOM(order.target_sku, req);
+  if (!bom) return res.status(400).json({ error: `No BOM recipe defined for ${order.sku}`, code: 'ASM_NO_BOM' });
+
+  const components = (bom.components || []).map((c) => {
+    const sku = c.component_sku || c.sku;
+    const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+    const perUnit = numOr0(c.qty) * (1 + numOr0(c.scrap_pct) / 100);
+    return {
+      sku,
+      per_unit: perUnit,
+      need: Math.round(perUnit * qty * 1000) / 1000,
+      prod,
+      cost: numOr0(c.cost) || numOr0(prod?.cost_price)
+    };
+  });
+
+  // Stock may have moved since the order was issued, so availability is checked
+  // again before anything is consumed.
+  const shortages = components
+    .filter((c) => !c.prod || c.need > numOr0(c.prod.stock))
+    .map((c) => ({ sku: c.sku, need: c.need, have: numOr0(c.prod?.stock) }));
+  if (shortages.length) {
+    return res.status(409).json({ error: 'Insufficient components for this build', code: 'ASM_INSUFFICIENT_COMPONENTS', shortages });
+  }
+
+  const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
   const refDoc = order.assembly_number;
   const movements = [];
 
-  // Consume components: ASM_OUT journal PER component + balance deduction (P2).
-  const bom = findBOM(order.sku, req);
-  (bom?.components || []).forEach((comp, i) => {
-    const compSku = comp.component_sku || comp.sku;
-    const compProd = v2Products.find(p => p.sku === compSku && visibleTo(p, req));
-    const used = (Number(comp.qty) || 0) * order.qty_to_build;
-    if (compProd) compProd.stock = Math.max(0, (Number(compProd.stock) || 0) - used);
-    movements.push({
-      id: `mov-${Date.now()}-${i}`,
-      movement_type: 'ASM_OUT',
-      product_name: compProd?.name || comp.component_name || comp.name || compSku,
-      sku: compSku,
-      qty: -used,
-      bin_code: order.target_bin || 'PB-A-1-01',
+  const rollback = () => {
+    movements.forEach((m) => {
+      const prod = v2Products.find((x) => x.sku === m.sku && visibleTo(x, req));
+      if (prod) prod.stock = numOr0(prod.stock) + numOr0(m.qty_abs);
+      const idx = v2Movements.findIndex((x) => x.id === m.id);
+      if (idx !== -1) v2Movements.splice(idx, 1);
+    });
+  };
+
+  for (const c of components) {
+    const out = applyStockMovement({
+      req,
+      sku: c.sku,
+      qty: c.need,
+      direction: 'OUT',
+      type: 'ASM_OUT',
       ref_doc: refDoc,
-      unit_cost: Number(compProd?.cost_price) || 0,
-      created_at: order.completed_at,
+      unit_cost: c.cost,
       created_by: order.created_by
     });
-  });
+    if (out.error) {
+      rollback();
+      return res.status(out.error.status).json(out.error.body);
+    }
+    movements.push(out.movement);
+  }
 
-  // The finished good must exist as a product, otherwise the ASM_IN cannot be
-  // booked and Serial Traceability stays empty forever (QA simulasi B6).
-  let outputProd = v2Products.find(p => p.sku === order.sku && visibleTo(p, req));
-  const unitHPP = order.qty_to_build > 0 ? (numOr0(order.total_cost) / order.qty_to_build) : 0;
+  const materialCost = components.reduce((a, c) => a + c.cost * c.need, 0);
+  const unitHPP = Math.round(materialCost / qty + numOr0(bom.labor_cost) + numOr0(bom.overhead_cost));
+  order.total_cost = unitHPP * qty;
+
+  let outputProd = v2Products.find((p) => p.sku === order.sku && visibleTo(p, req));
   if (!outputProd) {
     outputProd = {
       id: `prod-${Date.now()}`,
@@ -2878,71 +2960,69 @@ app.patch('/api/v2/assembly/orders/:id/complete', (req, res) => {
       category: 'PREBUILT',
       item_type: 'PREBUILT',
       uom: 'UNIT',
-      cost_price: Math.round(unitHPP),
+      cost_price: unitHPP,
       unit_price: Math.round(unitHPP * 1.25),
       stock: 0,
       is_assembly: true,
       is_serial: true,
       created_at: new Date().toISOString()
     };
-    v2Products.unshift(outputProd);
+    v2Products.unshift(stampRow(outputProd, req));
+  } else if (unitHPP > 0) {
+    // Latest rolled-up HPP wins: the KPI and the margin cards read cost_price.
+    outputProd.cost_price = unitHPP;
+    if (!numOr0(outputProd.unit_price)) outputProd.unit_price = Math.round(unitHPP * 1.25);
   }
-  outputProd.stock = (Number(outputProd.stock) || 0) + order.qty_to_build;
 
-  // One serial per built unit, so the SN ledger matches the stock it protects.
-  const serials = [];
-  for (let i = 0; i < order.qty_to_build; i += 1) {
-    const sn = `SN-${order.sku}-${Date.now()}-${i + 1}`;
-    const rec = {
-      id: `sn-${Date.now()}-${i}`,
-      company_name: order.company_name || req.companyName,
-      serial_no: sn,
-      sku: order.sku,
-      product_name: outputProd.name,
-      status: 'IN_STOCK',
-      bin_code: order.target_bin || 'PB-A-1-01',
-      ref_doc: order.assembly_number,
-      created_at: order.completed_at
-    };
-    v2Serials.unshift(stampRow(rec, req));
-    serials.push(rec);
-  }
-  order.serials = serials.map((s) => s.serial_no);
-  order.serial_generated = serials[0]?.serial_no || null;
-
-  // Receive finished goods: ASM_IN at the ACTUAL rolled-up unit cost (P2).
-  const actualUnitCost = order.qty_to_build > 0
-    ? (Number(order.total_cost) || 0) / order.qty_to_build
-    : (Number(outputProd?.cost_price) || 0);
-  movements.push({
-    id: `mov-${Date.now()}-out`,
-    movement_type: 'ASM_IN',
-    product_name: order.product_name,
+  const fgIn = applyStockMovement({
+    req,
     sku: order.sku,
-    qty: order.qty_to_build,
-    bin_code: order.target_bin,
+    qty,
+    direction: 'IN',
+    type: 'ASM_IN',
     ref_doc: refDoc,
-    unit_cost: actualUnitCost || outputProd?.cost_price || 0,
-    created_at: order.completed_at,
+    unit_cost: unitHPP,
+    bin_code: order.target_bin,
     created_by: order.created_by
   });
-  for (const m of movements) v2Movements.unshift(stampRow(m, req));
+  if (fgIn.error) {
+    rollback();
+    return res.status(fgIn.error.status).json(fgIn.error.body);
+  }
+  movements.push(fgIn.movement);
 
-  // Register serial number
-  v2Serials.unshift({
-    id: `sn-${Date.now()}`,
-    serial_no: generatedSN,
-    product_name: order.product_name,
-    sku: order.sku,
-    status: 'IN_STOCK',
-    bin_code: order.target_bin,
-    unit_cost: 25450000,
-    received_at: new Date().toISOString().substring(0, 10),
-    customer_warranty_end: new Date(Date.now() + 365 * 86400000).toISOString().substring(0, 10)
-  });
+  const serials = [];
+  if (outputProd.is_serial) {
+    for (let i = 0; i < qty; i += 1) {
+      const rec = {
+        id: `sn-${Date.now()}-${i}`,
+        company_name: outputProd.company_name || req.companyName,
+        serial_no: `SN-${order.sku}-${Date.now()}-${i + 1}`,
+        sku: order.sku,
+        product_name: outputProd.name,
+        status: 'IN_STOCK',
+        bin_code: order.target_bin || 'PB-A-1-01',
+        ref_doc: refDoc,
+        unit_cost: unitHPP,
+        created_at: now
+      };
+      v2Serials.unshift(stampRow(rec, req));
+      serials.push(rec);
+    }
+  }
 
-  res.json({ success: true, order, serial_generated: generatedSN, movements });
-});
+  order.status = 'COMPLETED';
+  order.completed_at = now;
+  order.qty_built = qty;
+  order.hpp_unit = unitHPP;
+  order.serials = serials.map((x) => x.serial_no);
+  order.serial_generated = serials[0]?.serial_no || null;
+
+  return res.json({ success: true, order, movements, serials: order.serials, hpp_unit: unitHPP });
+}
+
+app.post('/api/v2/assembly/orders/:id/complete', completeAssemblyOrder);
+app.patch('/api/v2/assembly/orders/:id/complete', completeAssemblyOrder);
 
 app.post('/api/v2/assembly/simulate', (req, res) => {
   const qty = Number(req.body.qty) || 1;
@@ -3055,10 +3135,31 @@ app.post('/api/v2/outbound/sales-orders', (req, res) => {
   res.status(201).json(newSO);
 });
 
+// An SO may be confirmed, held or cancelled by hand — but SHIPPED / DELIVERED /
+// COMPLETED are consequences of a delivery note. Forcing them here reported 100%
+// fulfilment with nothing shipped (QA 4.3).
+const SO_MANUAL_STATUSES = ['DRAFT', 'CONFIRMED', 'ON_HOLD', 'CANCELLED', 'VOID'];
+function guardSoStatus(next) {
+  const wanted = String(next || '').toUpperCase();
+  if (!wanted || SO_MANUAL_STATUSES.includes(wanted)) return null;
+  return {
+    status: 409,
+    body: {
+      error: `Status ${wanted} is driven by delivery notes (DRAFT → PICKED → SHIPPED → DELIVERED)`,
+      code: 'SO_STATUS_VIA_SJ',
+      allowed: SO_MANUAL_STATUSES
+    }
+  };
+}
+
 app.patch('/api/v2/outbound/sales-orders/:id/status', (req, res) => {
-  const so = v2SalesOrders.find(s => s.id === req.params.id);
+  const so = v2SalesOrders.find((s) => (s.id === req.params.id || s.so_number === req.params.id) && visibleTo(s, req));
   if (!so) return res.status(404).json({ error: 'Sales Order not found' });
-  so.status = req.body.status || so.status;
+  if (req.body?.status !== undefined) {
+    const blocked = guardSoStatus(req.body.status);
+    if (blocked) return res.status(blocked.status).json(blocked.body);
+    so.status = String(req.body.status).toUpperCase();
+  }
   res.json(so);
 });
 
@@ -3074,8 +3175,13 @@ app.post('/api/v2/outbound/pick-tasks', (req, res) => {
     product_sku: req.body.product_sku || '',
     product_name: req.body.product_name || '',
     qty: Number(req.body.qty) || 0,
+    picked_qty: Number(req.body.picked_qty) || 0,
+    // Without picked_by the productivity KPI has nobody to attribute the task to.
+    picked_by: req.body.picked_by || req.user?.name || req.user?.email || null,
+    status: req.body.status || 'IN_PROGRESS',
     bin_code: req.body.bin_code || '',
-    created_at: new Date().toISOString()
+    created_at: new Date().toISOString(),
+    completed_at: req.body.completed_at || null
   };
   v2PickTasks.unshift(pickTask);
   res.status(201).json({ success: true, pick_task: pickTask });
@@ -3101,12 +3207,17 @@ app.post('/api/v2/outbound/pack-tasks', (req, res) => {
   const newPack = {
     id: `pack-${Date.now()}`,
     pack_number: `PACK-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-    status: 'COMPLETED',
-    packed_by: req.body.packed_by || 'Siti Logistik',
-    box_count: Number(req.body.box_count) || 1,
-    total_weight_kg: Number(req.body.total_weight_kg) || 5.0,
+    status: req.body.status || 'COMPLETED',
+    packed_by: req.body.packed_by || req.user?.name || req.user?.email || null,
+    box_count: Number(req.body.packed_boxes ?? req.body.box_count) || 1,
+    packed_boxes: Number(req.body.packed_boxes ?? req.body.box_count) || 1,
+    total_weight_kg: Number(req.body.total_weight_kg) || 0,
     created_at: new Date().toISOString(),
-    ...req.body
+    completed_at: req.body.completed_at || new Date().toISOString(),
+    ...req.body,
+    // The row must belong to the caller's tenant, otherwise it is invisible to
+    // the tenant that created it (and the productivity KPI, QA 3.3).
+    company_name: req.companyName || req.body.company_name
   };
   v2PackTasks.unshift(newPack);
   res.status(201).json(newPack);
@@ -3176,72 +3287,159 @@ app.post('/api/v2/outbound/delivery-notes', (req, res) => {
     vehicle_no: b.vehicle_no || null,
     items: lines.map(({ sku, product_name, qty, unit_price, unit_cost }) => ({ sku, product_name, qty, unit_price, unit_cost })),
     total,
-    status: 'SHIPPED',
-    shipped_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+    status: 'DRAFT',
+    shipped_at: null,
     delivered_at: null,
     note: b.note || ''
   };
   v2DeliveryNotes.unshift(sj);
 
-  // Goods issue per line — the only place that may reduce stock for outbound.
-  const movements = [];
-  for (const l of lines) {
-    const out = applyStockMovement({
-      req,
-      sku: l.sku,
-      qty: l.qty,
-      direction: 'OUT',
-      type: 'GI',
-      ref_doc: sj.sj_number,
-      bin_code: l.prod.bin_code,
-      unit_cost: l.unit_cost,
-      created_by: 'Outbound Admin'
-    });
-    if (out.error) {
-      // Roll back the note: a partially shipped order is worse than a failure.
-      const idx = v2DeliveryNotes.findIndex((d) => d.id === sj.id);
-      if (idx !== -1) v2DeliveryNotes.splice(idx, 1);
-      return res.status(out.error.status).json(out.error.body);
-    }
-    movements.push(out.movement);
+  // Nothing leaves the warehouse here. Stock moves on /:id/ship and the AR
+  // invoice is only issued on /:id/deliver (QA 3.1): creating a note used to
+  // deduct stock and book AR from the SO payload before anything shipped.
+  return res.status(201).json({
+    success: true,
+    delivery_note: sj,
+    movements: [],
+    next: `/api/v2/outbound/delivery-notes/${sj.id}/ship`
+  });
+});
 
-    // Serialised goods: the serials leave stock with the note, otherwise the
-    // traceability KPI divides every SN ever built by the units left on hand.
-    if (l.prod.is_serial) {
-      const mine = v2Serials
-        .filter((s) => s.sku === l.sku && String(s.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(s, req))
-        .slice(0, l.qty);
-      mine.forEach((s) => {
-        s.status = 'SHIPPED';
-        s.ref_doc_out = sj.sj_number;
-        s.shipped_at = sj.shipped_at;
-        s.client_name = sj.client_name;
-      });
-    }
-  }
+// --- Outbound state machine: DRAFT -> PICKED -> SHIPPED -> DELIVERED ---
+// Stock leaves the building at SHIPPED (goods issue) and the invoice is issued
+// at DELIVERED, so a note that is merely printed never touches valuation or P&L.
+const SJ_TRANSITIONS = {
+  DRAFT: ['PICKED', 'SHIPPED'],
+  PICKED: ['SHIPPED'],
+  SHIPPED: ['DELIVERED'],
+  DELIVERED: []
+};
 
-  so.status = 'SHIPPED';
-  so.shipped_at = sj.shipped_at;
+function findDeliveryNote(idOrNumber, req) {
+  return v2DeliveryNotes.find((d) => (d.id === idOrNumber || d.sj_number === idOrNumber) && visibleTo(d, req));
+}
 
-  // AR invoice derives from this delivery note only.
+function findSalesOrderFor(sj) {
+  return v2SalesOrders.find((s) => (sj.so_id && s.id === sj.so_id) || (sj.so_number && s.so_number === sj.so_number));
+}
+
+// The invoice mirrors the delivery note (client, lines, qty, price), never the
+// sales order: the old handler copied the SO and produced a fixed Rp 168 jt AR.
+function createArFromDeliveryNote(sj, req) {
+  const existing = v2ArInvoices.find((a) => a.sj_number === sj.sj_number);
+  if (existing) return { existing };
+  const lines = Array.isArray(sj.items) ? sj.items : [];
+  const amount = lines.reduce((a, l) => a + numOr0(l.qty) * numOr0(l.unit_price), 0) || numOr0(sj.total);
+  const so = findSalesOrderFor(sj);
   const arInv = {
     id: `ar-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    company_name: sj.company_name,
+    company_name: sj.company_name || req.companyName,
     inv_no: `INV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     client: sj.client_name,
-    so_number: so.so_number,
+    so_number: sj.so_number,
     sj_number: sj.sj_number,
     issue_date: new Date().toISOString().substring(0, 10),
     due_date: new Date(Date.now() + 30 * 86400000).toISOString().substring(0, 10),
-    amount: total,
-    balance: total,
+    amount,
+    balance: amount,
     status: 'unpaid',
-    term: so.payment_terms || 'NET 30'
+    term: so?.payment_terms || 'NET 30',
+    items: lines.map(({ sku, product_name, qty, unit_price }) => ({ sku, product_name, qty, unit_price }))
   };
-  v2ArInvoices.unshift(arInv);
+  v2ArInvoices.unshift(stampRow(arInv, req));
+  return { invoice: arInv };
+}
 
-  return res.status(201).json({ success: true, delivery_note: sj, movements, invoice: arInv });
-});
+function advanceDeliveryNote(req, res, target) {
+  const sj = findDeliveryNote(req.params.id, req);
+  if (!sj) return res.status(404).json({ error: 'Delivery note not found', code: 'SJ_NOT_FOUND' });
+  const status = String(sj.status || '').toUpperCase();
+  const wanted = String(target || '').toUpperCase();
+  if (!Object.prototype.hasOwnProperty.call(SJ_TRANSITIONS, status)) {
+    return res.status(409).json({ error: `Unknown delivery note status ${status}`, code: 'SJ_BAD_STATE' });
+  }
+  if (status === wanted) {
+    return res.status(409).json({ error: `${sj.sj_number} is already ${wanted}`, code: 'SJ_ALREADY_IN_STATE' });
+  }
+  if (!SJ_TRANSITIONS[status].includes(wanted)) {
+    return res.status(409).json({
+      error: `Cannot move ${sj.sj_number} from ${status} to ${wanted}`,
+      code: 'SJ_INVALID_TRANSITION',
+      allowed: SJ_TRANSITIONS[status]
+    });
+  }
+
+  const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
+  const movements = [];
+  const so = findSalesOrderFor(sj);
+
+  if (wanted === 'SHIPPED') {
+    const lines = Array.isArray(sj.items) ? sj.items : [];
+    if (!lines.length) return res.status(400).json({ error: 'Delivery note has no item lines', code: 'SJ_NO_ITEMS' });
+    for (const l of lines) {
+      const out = applyStockMovement({
+        req,
+        sku: l.sku,
+        qty: numOr0(l.qty),
+        direction: 'OUT',
+        type: 'GI',
+        ref_doc: sj.sj_number,
+        unit_cost: numOr0(l.unit_cost),
+        created_by: req.user?.email || 'Outbound Admin'
+      });
+      // A partially shipped note is worse than a rejected one: undo the lines
+      // already booked before returning the error.
+      if (out.error) {
+        movements.forEach((m) => {
+          const prod = v2Products.find((x) => x.sku === m.sku && visibleTo(x, req));
+          if (prod) prod.stock = numOr0(prod.stock) + numOr0(m.qty_abs);
+          const idx = v2Movements.findIndex((x) => x.id === m.id);
+          if (idx !== -1) v2Movements.splice(idx, 1);
+        });
+        return res.status(out.error.status).json(out.error.body);
+      }
+      movements.push(out.movement);
+
+      if (out.prod?.is_serial) {
+        v2Serials
+          .filter((sr) => sr.sku === l.sku && String(sr.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(sr, req))
+          .slice(0, numOr0(l.qty))
+          .forEach((sr) => {
+            sr.status = 'SHIPPED';
+            sr.ref_doc_out = sj.sj_number;
+            sr.shipped_at = now;
+            sr.client_name = sj.client_name;
+          });
+      }
+    }
+    sj.status = 'SHIPPED';
+    sj.shipped_at = now;
+    if (so) { so.status = 'SHIPPED'; so.shipped_at = now; }
+    return res.json({ success: true, delivery_note: sj, movements, next: `${sj.id}/deliver` });
+  }
+
+  if (wanted === 'DELIVERED') {
+    const { invoice, existing } = createArFromDeliveryNote(sj, req);
+    const shippedSkus = new Set((sj.items || []).map((l) => l.sku));
+    v2Serials
+      .filter((sr) => shippedSkus.has(sr.sku) && String(sr.status || '').toUpperCase() === 'SHIPPED' && visibleTo(sr, req))
+      .forEach((sr) => { sr.status = 'SOLD'; sr.sold_at = now; });
+    sj.status = 'DELIVERED';
+    sj.delivered_at = now;
+    if (so) { so.status = 'DELIVERED'; so.delivered_at = now; }
+    return res.json({ success: true, delivery_note: sj, invoice: invoice || existing, already_invoiced: !!existing });
+  }
+
+  // PICKED — picking confirmed, still no stock impact.
+  sj.status = 'PICKED';
+  sj.picked_at = now;
+  return res.json({ success: true, delivery_note: sj });
+}
+
+app.patch('/api/v2/outbound/delivery-notes/:id/status', (req, res) => advanceDeliveryNote(req, res, req.body?.status));
+app.post('/api/v2/outbound/delivery-notes/:id/pick', (req, res) => advanceDeliveryNote(req, res, 'PICKED'));
+app.post('/api/v2/outbound/delivery-notes/:id/ship', (req, res) => advanceDeliveryNote(req, res, 'SHIPPED'));
+app.post('/api/v2/outbound/delivery-notes/:id/deliver', (req, res) => advanceDeliveryNote(req, res, 'DELIVERED'));
 
 // --- MODULE 2: FINANCE & COSTING ENDPOINTS ---
 app.get('/api/v2/finance/cogs', (req, res) => {
@@ -3404,10 +3602,35 @@ registerCollectionCrud({ route: '/api/v2/scm/vendor-prices', arr: v2VendorPrices
 registerCollectionCrud({ route: '/api/v2/scm/rtv', arr: v2RTVCases, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/assembly/boms', arr: v2BOMs, idKeys: ['id', 'target_sku'] });
 registerCollectionCrud({ route: '/api/v2/assembly/orders', arr: v2AssemblyOrders, idKeys: ['id'] });
-registerCollectionCrud({ route: '/api/v2/outbound/sales-orders', arr: v2SalesOrders, idKeys: ['id', 'so_number'] });
+registerCollectionCrud({
+  route: '/api/v2/outbound/sales-orders',
+  arr: v2SalesOrders,
+  idKeys: ['id', 'so_number'],
+  guard: (req, cur, body) => {
+    if (body.status === undefined) return null;
+    return guardSoStatus(body.status);
+  }
+});
 registerCollectionCrud({ route: '/api/v2/outbound/pick-tasks', arr: v2PickTasks, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/outbound/pack-tasks', arr: v2PackTasks, idKeys: ['id'] });
-registerCollectionCrud({ route: '/api/v2/outbound/delivery-notes', arr: v2DeliveryNotes, idKeys: ['id'] });
+registerCollectionCrud({
+  route: '/api/v2/outbound/delivery-notes',
+  arr: v2DeliveryNotes,
+  idKeys: ['id'],
+  // Status only advances through /pick, /ship and /deliver so the stock
+  // movement and the invoice can never be skipped.
+  guard: (req, cur, body) => {
+    if (body.status === undefined) return null;
+    if (String(body.status).toUpperCase() === String(cur.status || '').toUpperCase()) return null;
+    return {
+      status: 409,
+      body: {
+        error: 'Use POST /api/v2/outbound/delivery-notes/:id/pick | /ship | /deliver',
+        code: 'SJ_STATUS_VIA_ACTION'
+      }
+    };
+  }
+});
 // Finance documents need a real delete: the generic DELETE only voids, which
 // left the QA tenant holding Rp 504 jt of AR invoices that never existed and no
 // way to remove them from the API (QA simulasi §6).
@@ -3453,23 +3676,38 @@ function pnlSnapshot(req) {
   // Revenue is recognised when goods leave the warehouse, not when the order is
   // confirmed: an SO alone gave gross_profit = revenue and a 100% margin, i.e.
   // profit booked before shipping, invoicing, and COGS (QA F1).
-  const shipped = liveCompany(v2DeliveryNotes, req)
-    .filter((d) => ['SHIPPED', 'DELIVERED'].includes(String(d.status || '').toUpperCase()))
+  // Definition of done (QA run 3 §6): revenue only grows once a delivery note is
+  // DELIVERED. A note that is merely shipped is unbilled revenue, and a confirmed
+  // SO is neither — it used to be counted as shipped the moment it was created.
+  const notes = liveCompany(v2DeliveryNotes, req);
+  const byStatus = (status) => notes
+    .filter((d) => String(d.status || '').toUpperCase() === status)
     .reduce((sum, d) => sum + numOr0(d.total ?? d.total_amount), 0);
+  const delivered = byStatus('DELIVERED');
+  const shippedOnly = byStatus('SHIPPED');
   const invoiced = liveCompany(v2ArInvoices, req)
     .reduce((sum, a) => sum + numOr0(a.amount ?? a.total), 0);
-  // Prefer what was actually shipped; AR coverage is reported separately.
-  const revenue = shipped > 0 ? shipped : invoiced;
-  const cogs = liveCompany(v2Movements, req)
-    .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
+  // Legacy instances may hold invoices without a DELIVERED note; AR is the
+  // fallback basis, never the primary one.
+  const revenue = delivered > 0 ? delivered : invoiced;
+  // COGS must cover the same notes as the revenue: counting every GI (including
+  // notes still SHIPPED) produced a -60% margin against partial revenue.
+  const deliveredSjs = new Set(notes
+    .filter((d) => String(d.status || '').toUpperCase() === 'DELIVERED')
+    .map((d) => d.sj_number));
+  const giRows = liveCompany(v2Movements, req)
+    .filter((m) => String(m.movement_type).toUpperCase() === 'GI');
+  const taggedGi = giRows.filter((m) => deliveredSjs.has(m.ref_doc));
+  // Tagged movements win; untagged ones are only used when nothing is tagged
+  // (rows created before ref_doc was stored).
+  const cogsRows = taggedGi.length ? taggedGi : giRows;
+  const cogs = cogsRows
     .reduce((sum, m) => sum + (Math.abs(numOr0(m.qty)) * numOr0(m.unit_cost)), 0);
-  // Orders confirmed but never shipped are not revenue — surface them so the
-  // dashboard can say "Rp X belum diakui" instead of hiding them.
-  const confirmed = liveCompany(v2SalesOrders, req).reduce((sum, s) => sum + numOr0(s.total ?? s.total_amount), 0);
-  const unbilled = Math.max(0, confirmed - revenue);
+  const unbilled = shippedOnly;
   const grossProfit = revenue - cogs;
   const marginPct = revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : null;
-  return { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis: shipped > 0 ? 'delivery_notes' : (invoiced > 0 ? 'ar_invoices' : 'none') };
+  const revenueBasis = delivered > 0 ? 'delivery_notes_delivered' : (invoiced > 0 ? 'ar_invoices' : 'none');
+  return { revenue, cogs, grossProfit, marginPct, unbilled, shippedOnly, revenueBasis };
 }
 
 app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
@@ -3493,7 +3731,99 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
   });
 });
 
-app.get('/api/v2/managerial/worker-performance', (req, res) => res.json(scopeCompany(v2WorkerActivities, req)));
+app.get('/api/v2/managerial/worker-performance', (req, res) => {
+  // Productivity must come from the tasks that already exist (QA 3.3). The
+  // worker_activities collection is empty in a real tenant, so reading it
+  // reported "no workers" while pick/pack tasks were sitting in the database.
+  const perWorker = new Map();
+  const perDay = new Map();
+  const dayOf = (v) => String(v || '').substring(0, 10) || null;
+
+  const record = (name, date, { tasks = 1, picked = 0, boxes = 0, units = 0 }) => {
+    const worker = String(name || '').trim();
+    if (!worker) return;
+    const key = worker.toLowerCase();
+    const row = perWorker.get(key) || {
+      worker_name: worker, tasks_done: 0, picked_qty: 0, packed_boxes: 0, assembled_units: 0, days: new Set()
+    };
+    row.tasks_done += tasks;
+    row.picked_qty += picked;
+    row.packed_boxes += boxes;
+    row.assembled_units += units;
+    if (date) row.days.add(date);
+    perWorker.set(key, row);
+
+    if (!date) return;
+    const dkey = `${key}|${date}`;
+    const drow = perDay.get(dkey) || {
+      worker_name: worker, date, tasks_done: 0, picked_qty: 0, packed_boxes: 0, assembled_units: 0
+    };
+    drow.tasks_done += tasks;
+    drow.picked_qty += picked;
+    drow.packed_boxes += boxes;
+    drow.assembled_units += units;
+    perDay.set(dkey, drow);
+  };
+
+  for (const t of scopeCompany(v2PickTasks, req)) {
+    const status = String(t.status || '').toUpperCase();
+    const done = /COMPLETED|DONE|PICKED/.test(status) || (numOr0(t.qty) > 0 && numOr0(t.picked_qty) >= numOr0(t.qty));
+    if (!done) continue;
+    record(t.picked_by || t.assigned_to || t.worker_name, dayOf(t.completed_at || t.created_at), {
+      picked: numOr0(t.picked_qty) || numOr0(t.qty)
+    });
+  }
+
+  for (const t of scopeCompany(v2PackTasks, req)) {
+    record(t.packed_by || t.worker_name, dayOf(t.completed_at || t.created_at), {
+      boxes: numOr0(t.packed_boxes ?? t.box_count) || 1
+    });
+  }
+
+  for (const a of scopeCompany(v2AssemblyOrders, req)) {
+    if (String(a.status || '').toUpperCase() !== 'COMPLETED') continue;
+    record(a.completed_by || a.created_by, dayOf(a.completed_at), {
+      units: numOr0(a.qty_built ?? a.qty_to_build)
+    });
+  }
+
+  // Legacy worker_activities rows still count, they are simply not the only source.
+  for (const w of scopeCompany(v2WorkerActivities, req)) {
+    record(w.worker_name || w.worker_id || w.staff_name, dayOf(w.date || w.created_at), {
+      tasks: numOr0(w.tasks ?? w.task_count) || 1,
+      units: numOr0(w.output_qty)
+    });
+  }
+
+  const workers = [...perWorker.values()].map((w) => ({
+    worker_name: w.worker_name,
+    tasks_done: w.tasks_done,
+    picked_qty: Math.round(w.picked_qty * 100) / 100,
+    packed_boxes: w.packed_boxes,
+    assembled_units: w.assembled_units,
+    days_active: w.days.size,
+    avg_tasks_per_day: w.days.size ? Math.round((w.tasks_done / w.days.size) * 100) / 100 : w.tasks_done,
+    last_activity: [...w.days].sort().pop() || null
+  })).sort((a, b) => b.tasks_done - a.tasks_done);
+
+  const by_day = [...perDay.values()]
+    .map((r) => ({ ...r, picked_qty: Math.round(r.picked_qty * 100) / 100 }))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+
+  res.json({
+    generated_at: new Date().toISOString(),
+    sources: ['pick_tasks', 'pack_tasks', 'assembly_orders', 'worker_activities'],
+    totals: {
+      workers: workers.length,
+      tasks_done: workers.reduce((a, w) => a + w.tasks_done, 0),
+      picked_qty: Math.round(workers.reduce((a, w) => a + w.picked_qty, 0) * 100) / 100,
+      packed_boxes: workers.reduce((a, w) => a + w.packed_boxes, 0),
+      assembled_units: workers.reduce((a, w) => a + w.assembled_units, 0)
+    },
+    workers,
+    by_day
+  });
+});
 
 app.get('/api/v2/managerial/pnl', (req, res) => {
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,

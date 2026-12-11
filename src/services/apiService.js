@@ -148,7 +148,8 @@ export const apiService = {
     createBOM: (data) => fetchJson('/v2/assembly/boms', { method: 'POST', body: JSON.stringify(data) }),
     getOrders: () => fetchJson('/v2/assembly/orders'),
     createOrder: (data) => fetchJson('/v2/assembly/orders', { method: 'POST', body: JSON.stringify(data) }),
-    completeOrder: (id) => fetchJson(`/v2/assembly/orders/${id}/complete`, { method: 'PATCH' }),
+    // POST is the documented action; PATCH stays as a compatibility alias.
+    completeOrder: (id) => fetchJsonStrict(`/v2/assembly/orders/${id}/complete`, { method: 'POST' }),
     debundle: (data) => fetchJson('/v2/assembly/debundle', { method: 'POST', body: JSON.stringify(data) }),
     simulate: (data) => fetchJson('/v2/assembly/simulate', { method: 'POST', body: JSON.stringify(data) }),
     bomCrud: crud('/v2/assembly/boms'),
@@ -160,7 +161,12 @@ export const apiService = {
     getSalesOrders: () => fetchJson('/v2/outbound/sales-orders'),
     createSalesOrder: (data) => fetchJson('/v2/outbound/sales-orders', { method: 'POST', body: JSON.stringify(data) }),
     getDeliveryNotes: () => fetchJson('/v2/outbound/delivery-notes'),
-    createDeliveryNote: (data) => fetchJson('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify(data) }),
+    // Strict variants surface the server message (a silent 4xx looked like the
+    // form simply doing nothing — QA F3 / run 3 §3.1).
+    createDeliveryNote: (data) => fetchJsonStrict('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify(data) }),
+    pickDeliveryNote: (id) => fetchJsonStrict(`/v2/outbound/delivery-notes/${encodeURIComponent(id)}/pick`, { method: 'POST' }),
+    shipDeliveryNote: (id) => fetchJsonStrict(`/v2/outbound/delivery-notes/${encodeURIComponent(id)}/ship`, { method: 'POST' }),
+    deliverDeliveryNote: (id) => fetchJsonStrict(`/v2/outbound/delivery-notes/${encodeURIComponent(id)}/deliver`, { method: 'POST' }),
     getPackTasks: () => fetchJson('/v2/outbound/pack-tasks'),
     createPackTask: (data) => fetchJson('/v2/outbound/pack-tasks', { method: 'POST', body: JSON.stringify(data) }),
     getPickTasks: () => fetchJson('/v2/outbound/pick-tasks'),
@@ -251,7 +257,9 @@ export const apiService = {
   auth: {
     demo: (payload = {}) => fetchJsonStrict('/auth/demo', { method: 'POST', body: JSON.stringify(payload) }),
     login: (email, password) => fetchJsonStrict('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
-    me: () => fetchJson('/auth/me'),
+    // Strict: a network blip or a 5xx while the server boots must not look like
+    // "not authenticated", otherwise the UI logs the user out silently.
+    me: () => fetchJsonStrict('/auth/me'),
     updateProfile: (data) => fetchJsonStrict('/auth/profile', { method: 'PUT', body: JSON.stringify(data) })
   },
 

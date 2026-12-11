@@ -117,11 +117,19 @@ function App() {
       .then((me) => {
         if (!me?.authenticated) throw new Error('not authenticated');
       })
-      .catch(() => {
-        localStorage.removeItem('moai_auth_session');
-        localStorage.removeItem('moai_auth_token');
-        localStorage.removeItem('moai_demo_mode');
-        setSession(null);
+      .catch((err) => {
+        // Only a real rejection (401/403) ends the session. A tunnel hiccup or a
+        // 500 during deploy used to wipe the token and drop the user on the
+        // login screen with no explanation.
+        const status = Number(err && err.status);
+        if (status === 401 || status === 403) {
+          localStorage.removeItem('moai_auth_session');
+          localStorage.removeItem('moai_auth_token');
+          localStorage.removeItem('moai_demo_mode');
+          setSession(null);
+        } else {
+          console.warn('[Auth] session kept — /auth/me failed:', err && err.message);
+        }
       });
   }, []);
 

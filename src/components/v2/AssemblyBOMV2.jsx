@@ -103,6 +103,11 @@ export default function AssemblyBOMV2({ session, language, activeFeature, onFeat
     return initialProducts;
   });
 
+  // Completion feedback (server errors must be visible, not alert() fiction).
+  const [completeError, setCompleteError] = useState(null);
+  const [completeMessage, setCompleteMessage] = useState(null);
+  const [completingId, setCompletingId] = useState(null);
+
   // Simulation state
   const [simQty, setSimQty] = useState(5);
 
@@ -203,28 +208,28 @@ export default function AssemblyBOMV2({ session, language, activeFeature, onFeat
     setShowOrderModal(false);
   };
 
-  // Complete Order
-  const handleCompleteOrder = (orderId) => {
-    const genSerial = generateAssemblySerial();
-    const updated = orders.map(o => {
-      if (o.id === orderId) {
-        return {
-          ...o,
-          status: 'COMPLETED',
-          completed_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
-          serial_generated: genSerial
-        };
-      }
-      return o;
-    });
-    setOrders(updated);
-    apiService.assembly.completeOrder(orderId);
+  // Complete Order — the server consumes components, books the finished good at
+  // the rolled-up HPP and creates the serials. The old handler invented an SN,
+  // flipped the status locally and alerted success even when nothing was posted.
+  const handleCompleteOrder = async (orderId) => {
+    setCompleteError(null);
+    setCompletingId(orderId);
     try {
-      localStorage.setItem('moai_v2_assembly_orders', JSON.stringify(updated));
+      const res = await apiService.assembly.completeOrder(orderId);
+      const done = res && res.order;
+      if (!done) throw new Error('Server tidak mengembalikan order hasil perakitan');
+      setOrders(prev => prev.map(o => (o.id === orderId ? { ...o, ...done } : o)));
+      const serial = (res.serials && res.serials[0]) || done.serial_generated;
+      setCompleteMessage(isId
+        ? `Perakitan ${done.assembly_number} selesai — ${done.qty_built || done.qty_to_build} unit masuk stok dengan HPP Rp ${Number(res.hpp_unit || 0).toLocaleString('id-ID')}${serial ? ` · SN ${serial}` : ''}.`
+        : `Assembly ${done.assembly_number} completed — HPP Rp ${Number(res.hpp_unit || 0).toLocaleString('id-ID')}.`);
+      apiService.masterData.getProducts().then(d => { if (Array.isArray(d)) setProducts(d); });
+      apiService.assembly.getOrders().then(d => { if (Array.isArray(d)) setOrders(d); });
     } catch (err) {
-      console.error('Failed to save orders to localStorage', err);
+      setCompleteError(`${err.message}`);
+    } finally {
+      setCompletingId(null);
     }
-    alert(isId ? `Perakitan selesai! Unit masuk ke zona Prebuilt dengan Serial Number: ${genSerial}` : `Assembly completed! Output unit received in Prebuilt zone with SN: ${genSerial}`);
   };
 
   // Execute De-bundling (Disassembly)
@@ -431,6 +436,16 @@ export default function AssemblyBOMV2({ session, language, activeFeature, onFeat
       {/* ========================================================================= */}
       {activeTab === 'orders' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {completeMessage && (
+            <div id="asm-success" style={{ backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', padding: '0.85rem 1.25rem', borderRadius: '0.5rem', color: '#047857', fontSize: '0.875rem', fontWeight: '600' }}>
+              {completeMessage}
+            </div>
+          )}
+          {completeError && (
+            <div id="asm-error" style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', padding: '0.85rem 1.25rem', borderRadius: '0.5rem', color: '#b91c1c', fontSize: '0.875rem', fontWeight: '600' }}>
+              {completeError}
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#ffffff', padding: '1rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
             <div>
               <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: '700', color: 'var(--primary-color)' }}>
@@ -494,10 +509,12 @@ export default function AssemblyBOMV2({ session, language, activeFeature, onFeat
                     <td style={{ padding: '0.75rem 1rem' }}>
                       {o.status === 'ISSUED' && (
                         <button
+                          id={`btn-complete-asm-${o.assembly_number || o.id}`}
+                          disabled={completingId === o.id}
                           onClick={() => handleCompleteOrder(o.id)}
-                          style={{ backgroundColor: '#047857', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontWeight: '600', fontSize: '0.75rem', cursor: 'pointer' }}
+                          style={{ backgroundColor: '#047857', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontWeight: '600', fontSize: '0.75rem', cursor: completingId === o.id ? 'wait' : 'pointer' }}
                         >
-                          Selesaikan & Terbitkan SN
+                          {completingId === o.id ? 'Memproses…' : 'Selesaikan & Terbitkan SN'}
                         </button>
                       )}
                     </td>
