@@ -723,14 +723,51 @@ async function runSuite() {
       });
     });
 
-    await test('Worker performance aggregates pick/pack/assembly tasks (QA 3.3)', async () => {
+    await test('Pick task lifecycle: operator + picked_qty recorded, productivity follows (QA 3.3)', async () => {
       const prods = listOf(await request('/v2/master/products'));
-      const p = prods[0];
+      const p = prods.find((x) => Number(x.stock) >= 4) || prods[0];
       const picker = `QA Picker ${Date.now() % 100000}`;
-      await request('/v2/outbound/pick-tasks', {
-        method: 'POST',
-        body: JSON.stringify({ product_sku: p.sku, qty: 4, picked_qty: 4, picked_by: picker, status: 'COMPLETED' })
+
+      // Unknown SKU, impossible quantity and an oversize pick are refused.
+      await expectStatus('/v2/outbound/pick-tasks', 404, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product_sku: 'SKU-TIDAK-ADA', qty: 1, picked_by: picker })
       });
+      await expectStatus('/v2/outbound/pick-tasks', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product_sku: p.sku, qty: 0, picked_by: picker })
+      });
+      await expectStatus('/v2/outbound/pick-tasks', 409, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product_sku: p.sku, qty: Number(p.stock) + 1000, picked_by: picker })
+      });
+
+      const created = await request('/v2/outbound/pick-tasks', {
+        method: 'POST',
+        body: JSON.stringify({ product_sku: p.sku, qty: 4, picked_by: picker })
+      });
+      const task = created.pick_task;
+      if (!task) throw new Error('pick task not created');
+      if (String(task.status).toUpperCase() !== 'IN_PROGRESS') throw new Error(`task created as ${task.status}, expected IN_PROGRESS`);
+      if (Number(task.picked_qty) !== 0) throw new Error('picked_qty should start at 0');
+      if (task.picked_by !== picker) throw new Error(`operator stored as ${task.picked_by}`);
+
+      await expectStatus(`/v2/outbound/pick-tasks/${task.id}/complete`, 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ picked_qty: 99 })
+      });
+
+      const done = await request(`/v2/outbound/pick-tasks/${task.id}/complete`, {
+        method: 'POST', body: JSON.stringify({ picked_qty: 3 })
+      });
+      if (String(done.pick_task.status).toUpperCase() !== 'COMPLETED') throw new Error('task not COMPLETED');
+      if (Number(done.pick_task.picked_qty) !== 3) throw new Error(`picked_qty ${done.pick_task.picked_qty}, expected 3`);
+      if (!done.pick_task.completed_at) throw new Error('completed_at missing');
+      await expectStatus(`/v2/outbound/pick-tasks/${task.id}/complete`, 409, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ picked_qty: 1 })
+      });
+
       await request('/v2/outbound/pack-tasks', {
         method: 'POST',
         body: JSON.stringify({ packed_by: 'QA Packer', packed_boxes: 3 })
@@ -740,7 +777,7 @@ async function runSuite() {
       if (!Array.isArray(perf.workers) || !perf.workers.length) throw new Error('no workers aggregated');
       const row = perf.workers.find((w) => w.worker_name === picker);
       if (!row) throw new Error(`pick task of ${picker} is missing from the aggregate`);
-      if (Number(row.picked_qty) !== 4) throw new Error(`picked_qty ${row.picked_qty}, expected 4`);
+      if (Number(row.picked_qty) < 3) throw new Error(`picked_qty ${row.picked_qty}, expected at least 3`);
       const packer = perf.workers.find((w) => w.worker_name === 'QA Packer');
       // The suite tenant is reused across runs, so boxes accumulate.
       if (!packer || Number(packer.packed_boxes) < 3) throw new Error(`pack task was not aggregated (${packer?.packed_boxes})`);

@@ -164,12 +164,23 @@ const sjPut = await call(`/v2/outbound/delivery-notes/${sj.id}`, { method: 'PUT'
 check('SJ status cannot be rewound via PUT (409)', sjPut.status === 409, `HTTP ${sjPut.status} ${sjPut.json?.code || ''}`);
 
 const pickerName = 'E2E Picker';
-await call('/v2/outbound/pick-tasks', { method: 'POST', body: { product_sku: 'E2E-PC-01', qty: 2, picked_qty: 2, picked_by: pickerName, status: 'COMPLETED' } });
+const pickSku = (await call('/v2/master/products')).json.find((p) => Number(p.stock) >= 1)?.sku || 'E2E-RAM-01';
+const pickNoSku = await call('/v2/outbound/pick-tasks', { method: 'POST', body: { product_sku: 'SKU-HANTU', qty: 1, picked_by: pickerName } });
+check('pick task with unknown SKU refused (404)', pickNoSku.status === 404, `HTTP ${pickNoSku.status} ${pickNoSku.json?.code || ''}`);
+const pickTask = await call('/v2/outbound/pick-tasks', { method: 'POST', body: { product_sku: pickSku, qty: 1, picked_by: pickerName } });
+const taskId = pickTask.json?.pick_task?.id;
+check('pick task starts IN_PROGRESS with an operator', String(pickTask.json?.pick_task?.status).toUpperCase() === 'IN_PROGRESS' && pickTask.json?.pick_task?.picked_by === pickerName,
+  `status=${pickTask.json?.pick_task?.status} by=${pickTask.json?.pick_task?.picked_by}`);
+const pickDone = await call(`/v2/outbound/pick-tasks/${taskId}/complete`, { method: 'POST', body: { picked_qty: 1 } });
+check('pick task completion records picked_qty + timestamp', String(pickDone.json?.pick_task?.status).toUpperCase() === 'COMPLETED' && Number(pickDone.json?.pick_task?.picked_qty) === 1 && Boolean(pickDone.json?.pick_task?.completed_at),
+  `status=${pickDone.json?.pick_task?.status} picked=${pickDone.json?.pick_task?.picked_qty}`);
+const pickRepeat = await call(`/v2/outbound/pick-tasks/${taskId}/complete`, { method: 'POST', body: { picked_qty: 1 } });
+check('double pick completion refused (409)', pickRepeat.status === 409, `HTTP ${pickRepeat.status} ${pickRepeat.json?.code || ''}`);
 await call('/v2/outbound/pack-tasks', { method: 'POST', body: { packed_by: 'E2E Packer', packed_boxes: 2 } });
 const perf = (await call('/v2/managerial/worker-performance')).json;
 const pickRow = perf?.workers?.find((w) => w.worker_name === pickerName);
 const packRow = perf?.workers?.find((w) => w.worker_name === 'E2E Packer');
-check('worker-performance aggregates pick + pack tasks', Boolean(pickRow && packRow) && Number(pickRow?.picked_qty) === 2 && Number(packRow?.packed_boxes) === 2,
+check('worker-performance aggregates pick + pack tasks', Boolean(pickRow && packRow) && Number(pickRow?.picked_qty) >= 1 && Number(packRow?.packed_boxes) >= 2,
   `workers=${perf?.workers?.length} picked=${pickRow?.picked_qty} boxes=${packRow?.packed_boxes}`);
 
 // 9. VOID excluded from KPI lists
