@@ -119,7 +119,9 @@ export const apiService = {
 
   // Modul 2: Supply Chain Management (SCM) & Inbound
   scm: {
-    getPurchaseOrders: () => fetchJson('/v2/scm/purchase-orders'),
+    // VOID documents stay auditable: the KPI lists keep excluding them, but the
+    // PO screen can ask for the archive (QA R3).
+    getPurchaseOrders: (includeVoid = false) => fetchJson(`/v2/scm/purchase-orders${includeVoid ? '?include_void=true' : ''}`),
     createPurchaseOrder: (data) => fetchJson('/v2/scm/purchase-orders', { method: 'POST', body: JSON.stringify(data) }),
     getRequisitions: () => fetchJson('/v2/scm/requisitions'),
     createRequisition: (data) => fetchJson('/v2/scm/requisitions', { method: 'POST', body: JSON.stringify(data) }),
