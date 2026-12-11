@@ -191,7 +191,7 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
   // New Client Form
   const emptyClient = {
     name: '', code: '', segment: 'corporate', contact: '', phone: '', email: '',
-    billing_address: '', payment_terms: 'NET 30', credit_limit: '', outstanding: 0
+    npwp: '', billing_address: '', payment_terms: 'NET 30', credit_limit: '', outstanding: 0
   };
   const [newClient, setNewClient] = useState(emptyClient);
 
@@ -370,7 +370,7 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
     setNewClient({
       name: c.name || '', code: c.code || '', segment: c.segment || 'corporate',
       contact: c.contact || '', phone: c.phone || '', email: c.email || '',
-      billing_address: c.billing_address || '', payment_terms: c.payment_terms || 'NET 30',
+      npwp: c.npwp || '', billing_address: c.billing_address || '', payment_terms: c.payment_terms || 'NET 30',
       credit_limit: c.credit_limit ?? '', outstanding: c.outstanding ?? 0
     });
     setShowClientModal(true);
@@ -1029,6 +1029,8 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
                 <div><strong>Kontak PIC:</strong> {c.contact} ({c.phone})</div>
                 <div><strong>Email:</strong> {c.email}</div>
+                <div><strong>NPWP:</strong> {c.npwp || <span style={{ color: '#dc2626' }}>belum diisi</span>}</div>
+                <div><strong>{isId ? 'Alamat Penagihan' : 'Billing Address'}:</strong> {c.billing_address || <span style={{ color: '#dc2626' }}>belum diisi</span>}</div>
                 <div><strong>Payment Terms:</strong> {c.payment_terms}</div>
               </div>
 
@@ -1492,9 +1494,15 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                 </div>
               </div>
 
-              <div>
-                <label style={labelStyle}>{isId ? 'Alamat Penagihan' : 'Billing Address'}</label>
-                <input type="text" value={newClient.billing_address} onChange={e => setNewClient({ ...newClient, billing_address: e.target.value })} style={inputStyle} />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '0.75rem' }}>
+                <div>
+                  <label style={labelStyle}>NPWP</label>
+                  <input type="text" placeholder="01.234.567.8-901.000" value={newClient.npwp} onChange={e => setNewClient({ ...newClient, npwp: e.target.value })} style={inputStyle} />
+                </div>
+                <div>
+                  <label style={labelStyle}>{isId ? 'Alamat Penagihan' : 'Billing Address'}</label>
+                  <input type="text" value={newClient.billing_address} onChange={e => setNewClient({ ...newClient, billing_address: e.target.value })} style={inputStyle} />
+                </div>
               </div>
 
               <div>

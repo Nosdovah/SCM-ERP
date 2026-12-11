@@ -116,6 +116,48 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
     }
   };
 
+  // --- Invoice delivery (QA run 5 #1): send is recorded, print view opens -----
+  const [arMsg, setArMsg] = useState(null);
+  const [arBusyId, setArBusyId] = useState(null);
+
+  const reloadInvoices = async () => {
+    const data = await apiService.finance.getARInvoices();
+    if (Array.isArray(data)) {
+      setArInvoices(data);
+      try { localStorage.setItem('moai_v2_ar_invoices', JSON.stringify(data)); } catch (err) { console.debug(err); }
+    }
+  };
+
+  const handleSendInvoice = async (inv, channel = 'email') => {
+    setArMsg(null);
+    setArBusyId(inv.id);
+    try {
+      const res = await apiService.finance.sendARInvoice(inv.id, { channel });
+      await reloadInvoices();
+      setArMsg({ type: 'success', text: res?.note || `Invoice ${inv.inv_no} ditandai terkirim.` });
+      // The printable document is the actual delivery artefact.
+      window.open(apiService.finance.arInvoicePrintUrl(inv.id), '_blank', 'noopener');
+    } catch (err) {
+      setArMsg({ type: 'error', text: err?.message || 'Gagal mengirim invoice.' });
+    } finally {
+      setArBusyId(null);
+    }
+  };
+
+  const handleRemindInvoice = async (inv) => {
+    setArMsg(null);
+    setArBusyId(inv.id);
+    try {
+      const res = await apiService.finance.notifyARInvoice(inv.id);
+      await reloadInvoices();
+      setArMsg({ type: 'success', text: `Pengingat ${inv.inv_no} ke-${res?.reminder_count || 1} dicatat.` });
+    } catch (err) {
+      setArMsg({ type: 'error', text: err?.message || 'Gagal mengirim pengingat.' });
+    } finally {
+      setArBusyId(null);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       {/* Top Banner */}
@@ -299,6 +341,11 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
       {/* ========================================================================= */}
       {activeTab === 'ar' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {arMsg && (
+            <div id="ar-msg" style={{ backgroundColor: arMsg.type === 'error' ? '#fef2f2' : '#ecfdf5', border: `1px solid ${arMsg.type === 'error' ? '#fecaca' : '#a7f3d0'}`, color: arMsg.type === 'error' ? '#b91c1c' : '#047857', padding: '0.7rem 0.9rem', borderRadius: '0.5rem', fontSize: '0.82rem', fontWeight: '600' }}>
+              {arMsg.text}
+            </div>
+          )}
           <div style={{ backgroundColor: '#ffffff', borderRadius: '0.75rem', border: '1px solid var(--border-color)', overflow: 'hidden' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.85rem' }}>
               <thead>
@@ -306,29 +353,80 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
                   <th style={{ padding: '0.75rem 1rem' }}>No. Faktur (AR Invoice)</th>
                   <th style={{ padding: '0.75rem 1rem' }}>Klien / Pelanggan</th>
                   <th style={{ padding: '0.75rem 1rem' }}>Jatuh Tempo</th>
-                  <th style={{ padding: '0.75rem 1rem' }}>Total Piutang</th>
+                  <th style={{ padding: '0.75rem 1rem' }}>DPP · PPN · Total</th>
                   <th style={{ padding: '0.75rem 1rem' }}>Status</th>
                   <th style={{ padding: '0.75rem 1rem' }}>Aksi Penagihan</th>
                 </tr>
               </thead>
               <tbody>
-                {arInvoices.map(inv => (
-                  <tr key={inv.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                    <td style={{ padding: '0.75rem 1rem', fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary-color)' }}>{inv.inv_no}</td>
-                    <td style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>{inv.client}</td>
-                    <td style={{ padding: '0.75rem 1rem' }}>{inv.due_date}</td>
-                    <td style={{ padding: '0.75rem 1rem', fontWeight: '700' }}>{formatIDR(inv.amount)}</td>
+                {arInvoices.map(inv => {
+                  const taxRate = Number(inv.tax_rate) || 0;
+                  const total = inv.total != null ? Number(inv.total) : Number(inv.amount) || 0;
+                  const paid = String(inv.status || '').toLowerCase() === 'paid';
+                  return (
+                  <tr key={inv.id} id={`ar-row-${inv.inv_no}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: '0.75rem 1rem', fontFamily: 'monospace', fontWeight: '700', color: 'var(--primary-color)' }}>
+                      {inv.inv_no}
+                      {inv.sj_number && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: '500' }}>SJ: {inv.sj_number}</div>}
+                    </td>
+                    <td style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>
+                      {inv.client}
+                      {inv.client_address && <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: '400' }}>{inv.client_address}</div>}
+                    </td>
+                    <td style={{ padding: '0.75rem 1rem' }}>
+                      <div>{inv.due_date}</div>
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{inv.term || 'NET 30'}{inv.term_days != null ? ` · ${inv.term_days} hari` : ''}</div>
+                    </td>
+                    <td style={{ padding: '0.75rem 1rem' }}>
+                      <div style={{ fontWeight: '700' }}>{formatIDR(total)}</div>
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                        DPP {formatIDR(inv.dpp ?? inv.amount)}{' · '}
+                        {taxRate > 0 ? `PPN ${taxRate}% ${formatIDR(inv.tax_amount)}` : (inv.tax_note || 'PPN tidak dipungut')}
+                      </div>
+                    </td>
                     <td style={{ padding: '0.75rem 1rem' }}>
                       <span style={{ 
                         fontSize: '0.75rem', fontWeight: '800', padding: '0.2rem 0.5rem', borderRadius: '0.25rem',
-                        backgroundColor: inv.status.toLowerCase() === 'paid' ? '#ecfdf5' : '#fef3c7',
-                        color: inv.status.toLowerCase() === 'paid' ? '#047857' : '#b45309'
+                        backgroundColor: paid ? '#ecfdf5' : '#fef3c7',
+                        color: paid ? '#047857' : '#b45309'
                       }}>
-                        {inv.status.toUpperCase()}
+                        {String(inv.status || 'unpaid').toUpperCase()}
                       </span>
+                      {inv.sent_at && (
+                        <div style={{ fontSize: '0.68rem', color: '#1d4ed8', marginTop: '0.25rem', fontWeight: '600' }} title={inv.sent_to ? `Ke: ${inv.sent_to}` : ''}>
+                          Terkirim {String(inv.sent_at).slice(0, 16).replace('T', ' ')}{inv.send_count > 1 ? ` (${inv.send_count}×)` : ''}
+                        </div>
+                      )}
+                      {Number(inv.reminder_count) > 0 && (
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Pengingat: {inv.reminder_count}×</div>
+                      )}
                     </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      {inv.status.toLowerCase() !== 'paid' ? (
+                    <td style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '0.25rem' }}>
+                      <button
+                        id={`btn-send-inv-${inv.inv_no}`}
+                        disabled={arBusyId === inv.id}
+                        onClick={() => handleSendInvoice(inv, 'email')}
+                        style={{ backgroundColor: '#1d4ed8', color: '#ffffff', border: 'none', padding: '0.35rem 0.75rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: arBusyId === inv.id ? 'wait' : 'pointer', opacity: arBusyId === inv.id ? 0.7 : 1 }}
+                      >
+                        {arBusyId === inv.id ? 'Memproses…' : 'Kirim Invoice'}
+                      </button>
+                      <button
+                        id={`btn-print-inv-${inv.inv_no}`}
+                        onClick={() => window.open(apiService.finance.arInvoicePrintUrl(inv.id), '_blank', 'noopener')}
+                        style={{ background: 'none', border: '1px solid #cbd5e1', padding: '0.3rem 0.7rem', borderRadius: '0.375rem', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', color: '#334155' }}
+                      >
+                        Cetak / PDF
+                      </button>
+                      {!paid && (
+                        <button
+                          id={`btn-remind-inv-${inv.inv_no}`}
+                          onClick={() => handleRemindInvoice(inv)}
+                          style={{ background: 'none', border: 'none', padding: '0.2rem 0', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', color: '#b45309' }}
+                        >
+                          Kirim Pengingat
+                        </button>
+                      )}
+                      {!paid ? (
                         <button 
                           id={`btn-reconcile-${inv.id}`}
                           onClick={() => handleReconcileInvoice(inv.id)}
@@ -339,10 +437,11 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
                       ) : (
                         <span style={{ color: '#047857', fontWeight: '700', fontSize: '0.75rem' }}>✓ Lunas (Paid)</span>
                       )}
-                      <button onClick={() => { if (window.confirm(`Void invoice ${inv.inv_no}?`)) apiService.finance.arCrud.remove(inv.id).then(loadFinance); }} style={{ display: 'block', marginTop: '0.3rem', background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
+                      <button onClick={() => { if (window.confirm(`Void invoice ${inv.inv_no}?`)) apiService.finance.arCrud.remove(inv.id).then(loadFinance); }} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontSize: '0.75rem', fontWeight: '600' }}>Void</button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

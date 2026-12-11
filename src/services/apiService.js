@@ -187,6 +187,18 @@ export const apiService = {
     getAPBills: () => fetchJson('/v2/finance/ap-bills'),
     payAPBill: (id) => fetchJson(`/v2/finance/ap-bills/${id}/pay`, { method: 'POST' }),
     getARInvoices: () => fetchJson('/v2/finance/ar-invoices'),
+    // Invoice delivery: recorded send/reminder plus a printable document.
+    sendARInvoice: (id, data = {}) => fetchJsonStrict(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/send`, { method: 'POST', body: JSON.stringify(data) }),
+    notifyARInvoice: (id, data = {}) => fetchJsonStrict(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/notify`, { method: 'POST', body: JSON.stringify(data) }),
+    arInvoicePrintData: (id) => fetchJson(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/print?format=json`),
+    // A new tab cannot send the Authorization header, so the token rides along.
+    arInvoicePrintUrl: (id) => {
+      const token = getAuthToken() || '';
+      const company = getCompanyName();
+      const q = new URLSearchParams({ token });
+      if (company) q.set('company_name', company);
+      return `${BASE_URL}/v2/finance/ar-invoices/${encodeURIComponent(id)}/print?${q.toString()}`;
+    },
     reconcileARInvoice: (id) => fetchJson(`/v2/finance/ar-invoices/${id}/pay`, { method: 'POST' }),
     getWarrantyTickets: () => fetchJson('/v2/finance/warranty-tickets'),
     createWarrantyTicket: (data) => fetchJson('/v2/finance/warranty-tickets', { method: 'POST', body: JSON.stringify(data) }),
@@ -270,6 +282,9 @@ export const apiService = {
     list: () => fetchJson('/companies'),
     users: () => fetchJson('/company-users'),
     addUser: (data) => fetchJsonStrict('/company-users', { method: 'POST', body: JSON.stringify(data) }),
-    removeUser: (id) => fetchJsonStrict(`/company-users/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    removeUser: (id) => fetchJsonStrict(`/company-users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    // Issuer/billing block for invoices: address, NPWP, bank, PPN (QA run 5 #2/#4).
+    profile: () => fetchJson('/v2/company/profile'),
+    saveProfile: (data) => fetchJsonStrict('/v2/company/profile', { method: 'PUT', body: JSON.stringify(data) })
   }
 };

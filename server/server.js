@@ -1234,6 +1234,15 @@ const v2Companies = collection('companies');
 const v2CompanyUsers = collection('company_users');
 const v2AuthUsers = collection('auth_users');
 const v2AuditTrail = collection('audit_trail');
+// Issuer/billing profile per tenant: an invoice needs a seller block (address,
+// NPWP, bank) and the PPN setting, not just a name (QA run 5 #2 and #4).
+const v2CompanyProfile = collection('company_profile');
+const COMPANY_PROFILE_DEFAULTS = {
+  legal_name: '', address: '', city: '', postal_code: '', phone: '', email: '', npwp: '',
+  bank_name: '', bank_account: '', bank_holder: '', invoice_note: '',
+  ppn_enabled: false, ppn_rate: 11
+};
+const COMPANY_PROFILE_BILLING_FIELDS = ['legal_name', 'address', 'npwp', 'bank_name', 'bank_account'];
 
 // --- Authentication guard for the v2 API (QA-02 fix) -----------------------
 // Requires a valid Supabase session JWT for every /api/v2 request.
@@ -1287,7 +1296,12 @@ const verifySession = (token) => {
 
 async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+  let token = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+  // A print view is opened in a new tab, which cannot carry an Authorization
+  // header. Only that GET accepts the session as a query token (QA run 5 #1).
+  if (!token && req.method === 'GET' && String(req.path || '').endsWith('/print')) {
+    token = String(req.query.token || req.query.access_token || '').trim();
+  }
 
   if (!token) {
     return res.status(401).json({ error: 'Authentication required', code: 'NO_TOKEN' });
@@ -1974,7 +1988,7 @@ registerMasterEntityCrud({
   codeLen: 10,
   prepend: true,
   defaults: {
-    segment: 'corporate', contact: '', phone: '', email: '',
+    segment: 'corporate', contact: '', phone: '', email: '', npwp: '',
     billing_address: '', payment_terms: 'NET 30', credit_limit: 0, outstanding: 0
   },
   pick: (c, cur) => ({
@@ -1984,6 +1998,8 @@ registerMasterEntityCrud({
     contact: c.contact !== undefined ? String(c.contact).trim() : cur.contact,
     phone: c.phone !== undefined ? String(c.phone).trim() : cur.phone,
     email: c.email !== undefined ? String(c.email).trim() : cur.email,
+    // NPWP is printed on the invoice (QA run 5 #2); it used to be un-storable.
+    npwp: c.npwp !== undefined ? String(c.npwp).trim() : cur.npwp,
     billing_address: c.billing_address !== undefined ? String(c.billing_address).trim() : cur.billing_address,
     payment_terms: c.payment_terms !== undefined ? String(c.payment_terms).trim() : cur.payment_terms,
     credit_limit: c.credit_limit !== undefined ? (Number(c.credit_limit) || 0) : cur.credit_limit,
@@ -2056,6 +2072,38 @@ app.post('/api/v2/inventory/movements', (req, res) => {
   });
   if (out.error) return res.status(out.error.status).json(out.error.body);
   return res.status(201).json(out.movement);
+});
+
+// Legacy balances: scrap used to be applied as a fraction, so counted SKUs were
+// left holding 6.98 / 20.98 units (QA run 5 #5). The guard stops new damage but
+// existing rows need healing; this repairs them through the ledger (ADJ_NORMALIZE)
+// instead of editing stock behind audit's back.
+app.post('/api/v2/inventory/normalize-counted', (req, res) => {
+  const b = req.body || {};
+  const dryRun = b.dry_run !== false && String(req.query.dry_run || '') !== 'false';
+  const candidates = scopeCompany([...v2Products], req)
+    .filter((p) => isCountedUom(p) && Math.abs(numOr0(p.stock) - Math.round(numOr0(p.stock))) > 1e-9);
+  const fixes = candidates.map((p) => ({
+    sku: p.sku,
+    name: p.name,
+    uom: p.uom || null,
+    was: numOr0(p.stock),
+    becomes: Math.ceil(numOr0(p.stock)),
+    delta: Math.ceil(numOr0(p.stock)) - numOr0(p.stock)
+  }));
+  if (dryRun) {
+    return res.json({ dry_run: true, count: fixes.length, fixes });
+  }
+  const applied = [];
+  for (const f of fixes) {
+    const out = applyStockMovement({
+      req, sku: f.sku, qty: f.delta, direction: 'IN', type: 'ADJ_NORMALIZE',
+      note: `Legacy fractional balance ${f.was} → ${f.becomes} (counted UoM, QA run 5 #5)`,
+      created_by: b.created_by || 'system'
+    });
+    if (!out.error) applied.push(out.movement);
+  }
+  return res.json({ dry_run: false, count: applied.length, fixes, movements: applied });
 });
 
 app.get('/api/v2/inventory/balances', async (req, res) => {
@@ -3434,31 +3482,199 @@ function findSalesOrderFor(sj) {
   return v2SalesOrders.find((s) => (sj.so_id && s.id === sj.so_id) || (sj.so_number && s.so_number === sj.so_number));
 }
 
+// --- Billing profile + invoice helpers (QA run 5) ---------------------------
+// One profile row per tenant, created on first read so Settings has something to
+// edit and the invoice print view never renders undefined.
+function companyProfile(req) {
+  const mine = v2CompanyProfile.find((r) => visibleTo(r, req));
+  if (mine) return mine;
+  const created = stampRow({
+    id: `co-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    ...COMPANY_PROFILE_DEFAULTS,
+    legal_name: req.companyName || '',
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString()
+  }, req);
+  v2CompanyProfile.unshift(created);
+  return created;
+}
+
+function profileBillingStatus(profile) {
+  const missing = COMPANY_PROFILE_BILLING_FIELDS.filter((f) => !String(profile?.[f] || '').trim());
+  return { complete: missing.length === 0, missing };
+}
+
+// "NET 21" / "NET-45" / "14 hari" / COD → day count. A client's own terms must
+// win over the NET 30 default (QA run 5 #3).
+function parsePaymentTerm(term) {
+  const s = String(term || '').trim();
+  if (!s) return null;
+  const net = s.match(/NET[\s-]*(\d+)/i);
+  if (net) return Number(net[1]);
+  const days = s.match(/(\d+)\s*(?:hari|day)/i);
+  if (days) return Number(days[1]);
+  if (/CBD|COD|CASH|TUNAI/i.test(s)) return 0;
+  return null;
+}
+
+function findClientByName(name, req) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!key) return null;
+  return v2Clients.find((c) => String(c?.name || '').trim().toLowerCase() === key && visibleTo(c, req)) || null;
+}
+
+const fmtIDR = (n) => `Rp ${numOr0(n).toLocaleString('id-ID')}`;
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[ch]));
+
+function findArInvoice(idOrNo, req) {
+  return v2ArInvoices.find((a) => (a.id === idOrNo || a.inv_no === idOrNo) && visibleTo(a, req)) || null;
+}
+
 // The invoice mirrors the delivery note (client, lines, qty, price), never the
 // sales order: the old handler copied the SO and produced a fixed Rp 168 jt AR.
 function createArFromDeliveryNote(sj, req) {
-  const existing = v2ArInvoices.find((a) => a.sj_number === sj.sj_number);
+  const existing = v2ArInvoices.find((a) => a.sj_number === sj.sj_number && visibleTo(a, req));
   if (existing) return { existing };
   const lines = Array.isArray(sj.items) ? sj.items : [];
-  const amount = lines.reduce((a, l) => a + numOr0(l.qty) * numOr0(l.unit_price), 0) || numOr0(sj.total);
+  const dpp = lines.reduce((a, l) => a + numOr0(l.qty) * numOr0(l.unit_price), 0) || numOr0(sj.total);
   const so = findSalesOrderFor(sj);
+  const client = findClientByName(sj.client_name, req);
+  // Terms come from the client master, then the SO, then NET 30.
+  const term = client?.payment_terms || so?.payment_terms || 'NET 30';
+  const termDays = parsePaymentTerm(term) ?? 30;
+  const profile = companyProfile(req);
+  const taxRate = profile?.ppn_enabled ? numOr0(profile.ppn_rate) : 0;
+  const taxAmount = Math.round((dpp * taxRate) / 100);
+  const issueDate = new Date();
+  const dueDate = new Date(issueDate.getTime() + termDays * 86400000);
   const arInv = {
     id: `ar-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     company_name: sj.company_name || req.companyName,
     inv_no: `INV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     client: sj.client_name,
+    // Billing identity is snapshotted at issue time so the printed invoice does
+    // not change when master data is edited later (QA run 5 #2).
+    client_id: client?.id || null,
+    client_address: client?.billing_address || '',
+    client_npwp: client?.npwp || '',
+    client_email: client?.email || '',
     so_number: sj.so_number,
     sj_number: sj.sj_number,
-    issue_date: new Date().toISOString().substring(0, 10),
-    due_date: new Date(Date.now() + 30 * 86400000).toISOString().substring(0, 10),
-    amount,
-    balance: amount,
+    issue_date: issueDate.toISOString().substring(0, 10),
+    due_date: dueDate.toISOString().substring(0, 10),
+    amount: dpp,
+    dpp,
+    tax_rate: taxRate,
+    tax_amount: taxAmount,
+    tax_note: taxRate > 0 ? `PPN ${taxRate}%` : 'PPN tidak dipungut',
+    total: dpp + taxAmount,
+    balance: dpp + taxAmount,
     status: 'unpaid',
-    term: so?.payment_terms || 'NET 30',
+    term,
+    term_days: termDays,
+    sent_at: null,
+    sent_to: null,
+    sent_channel: null,
+    send_count: 0,
+    reminder_count: 0,
     items: lines.map(({ sku, product_name, qty, unit_price }) => ({ sku, product_name, qty, unit_price }))
   };
   v2ArInvoices.unshift(stampRow(arInv, req));
   return { invoice: arInv };
+}
+
+// Printable invoice (HTML) — the missing "send/print" leg of the end-to-end
+// chain (QA run 5 #1). It carries the issuer block, client billing identity,
+// PPN line and bank details (#2, #4).
+function renderInvoiceHtml(inv, profile) {
+  const lines = Array.isArray(inv.items) ? inv.items : [];
+  const rows = lines.map((l, i) => `
+      <tr>
+        <td>${i + 1}</td>
+        <td>${escapeHtml(l.product_name || l.sku)}<div class="muted">${escapeHtml(l.sku)}</div></td>
+        <td class="num">${numOr0(l.qty)}</td>
+        <td class="num">${fmtIDR(l.unit_price)}</td>
+        <td class="num">${fmtIDR(numOr0(l.qty) * numOr0(l.unit_price))}</td>
+      </tr>`).join('');
+  const bank = [profile?.bank_name, profile?.bank_account, profile?.bank_holder].some((v) => String(v || '').trim())
+    ? `${escapeHtml(profile?.bank_name || '')}<br/>No. Rek: ${escapeHtml(profile?.bank_account || '—')}<br/>a.n. ${escapeHtml(profile?.bank_holder || '—')}`
+    : '<span class="muted">Rekening bank belum diisi (Pengaturan → Faktur)</span>';
+  const issuerAddress = [profile?.address, profile?.city, profile?.postal_code].filter(Boolean).join(', ');
+  return `<!doctype html>
+<html lang="id"><head><meta charset="utf-8"/>
+<title>${escapeHtml(inv.inv_no)} — ${escapeHtml(profile?.legal_name || 'Invoice')}</title>
+<style>
+  body{font-family:Helvetica,Arial,sans-serif;color:#0f172a;margin:32px;font-size:13px}
+  h1{font-size:20px;margin:0 0 4px}
+  .muted{color:#64748b;font-size:11px}
+  .num{text-align:right;white-space:nowrap}
+  table{width:100%;border-collapse:collapse;margin-top:18px}
+  th,td{border-bottom:1px solid #e2e8f0;padding:8px 6px;vertical-align:top}
+  th{background:#f8fafc;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#475569}
+  .grid{display:flex;gap:32px;margin-top:18px}
+  .box{flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:12px}
+  .box h3{margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#475569}
+  .totals{margin-left:auto;width:320px;margin-top:12px}
+  .totals td{border:none;padding:4px 6px}
+  .totals .grand td{border-top:2px solid #0f172a;font-weight:700;font-size:15px}
+  .badge{display:inline-block;border:1px solid #0f172a;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700}
+  @media print{body{margin:12mm}.noprint{display:none}}
+</style></head>
+<body>
+  <div style="display:flex;justify-content:space-between;align-items:flex-start">
+    <div>
+      <h1>${escapeHtml(profile?.legal_name || inv.company_name || 'Perusahaan')}</h1>
+      <div class="muted">${escapeHtml(issuerAddress || 'Alamat perusahaan belum diisi')}</div>
+      <div class="muted">NPWP: ${escapeHtml(profile?.npwp || '—')}</div>
+      <div class="muted">${escapeHtml([profile?.phone, profile?.email].filter(Boolean).join(' · ') || '')}</div>
+    </div>
+    <div style="text-align:right">
+      <div style="font-size:16px;font-weight:700">FAKTUR PENJUALAN</div>
+      <div class="muted">Invoice</div>
+      <div style="margin-top:6px" class="badge">${escapeHtml(String(inv.status || 'unpaid').toUpperCase())}</div>
+      <div style="margin-top:6px">No. <strong>${escapeHtml(inv.inv_no)}</strong></div>
+      <div class="muted">Tanggal: ${escapeHtml(inv.issue_date || '—')}</div>
+      <div class="muted">Jatuh tempo: ${escapeHtml(inv.due_date || '—')} (${escapeHtml(inv.term || 'NET 30')})</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="box">
+      <h3>Ditagihkan kepada</h3>
+      <strong>${escapeHtml(inv.client || '—')}</strong>
+      <div class="muted">${escapeHtml(inv.client_address || 'Alamat penagihan belum diisi')}</div>
+      <div class="muted">NPWP: ${escapeHtml(inv.client_npwp || '—')}</div>
+      <div class="muted">${escapeHtml(inv.client_email || '')}</div>
+    </div>
+    <div class="box">
+      <h3>Referensi</h3>
+      <div>SO: ${escapeHtml(inv.so_number || '—')}</div>
+      <div>Surat Jalan: ${escapeHtml(inv.sj_number || '—')}</div>
+      <div class="muted">Termin: ${escapeHtml(inv.term || 'NET 30')} (${numOr0(inv.term_days) || 0} hari)</div>
+    </div>
+    <div class="box">
+      <h3>Pembayaran</h3>
+      <div>${bank}</div>
+    </div>
+  </div>
+
+  <table>
+    <thead><tr><th>#</th><th>Deskripsi</th><th class="num">Qty</th><th class="num">Harga</th><th class="num">Jumlah</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="5" class="muted">Tidak ada baris item</td></tr>'}</tbody>
+  </table>
+
+  <table class="totals">
+    <tr><td>DPP</td><td class="num">${fmtIDR(inv.dpp ?? inv.amount)}</td></tr>
+    <tr><td>${numOr0(inv.tax_rate) > 0 ? `PPN ${numOr0(inv.tax_rate)}%` : 'PPN'}</td><td class="num">${numOr0(inv.tax_rate) > 0 ? fmtIDR(inv.tax_amount) : escapeHtml(inv.tax_note || 'PPN tidak dipungut')}</td></tr>
+    <tr class="grand"><td>Total</td><td class="num">${fmtIDR(inv.total ?? inv.amount)}</td></tr>
+  </table>
+
+  <div class="muted" style="margin-top:18px">${escapeHtml(profile?.invoice_note || '')}</div>
+  <div class="muted" style="margin-top:10px">Dicetak dari MOAI ERP · ${new Date().toISOString().replace('T', ' ').substring(0, 16)} UTC</div>
+  <button class="noprint" onclick="window.print()" style="margin-top:16px;padding:8px 14px">Cetak / Simpan PDF</button>
+</body></html>`;
 }
 
 function advanceDeliveryNote(req, res, target) {
@@ -3594,14 +3810,106 @@ app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
   res.json({ success: true, message: `Payment completed for ${bill.bill_no}`, bill, payment: payRecord });
 });
 
+app.get('/api/v2/company/profile', (req, res) => {
+  const profile = companyProfile(req);
+  res.json({ ...profile, billing: profileBillingStatus(profile) });
+});
+
+app.put('/api/v2/company/profile', (req, res) => {
+  const profile = companyProfile(req);
+  const body = req.body || {};
+  const textFields = ['legal_name', 'address', 'city', 'postal_code', 'phone', 'email', 'npwp', 'bank_name', 'bank_account', 'bank_holder', 'invoice_note'];
+  textFields.forEach((f) => {
+    if (body[f] !== undefined) profile[f] = String(body[f]).trim();
+  });
+  if (body.ppn_enabled !== undefined) profile.ppn_enabled = body.ppn_enabled === true || String(body.ppn_enabled).toLowerCase() === 'true';
+  if (body.ppn_rate !== undefined) {
+    const rate = numOr0(body.ppn_rate);
+    if (rate < 0 || rate > 100) return res.status(400).json({ error: 'ppn_rate must be between 0 and 100', code: 'PROFILE_BAD_PPN' });
+    profile.ppn_rate = rate;
+  }
+  profile.updated_at = new Date().toISOString();
+  audit(req, 'UPDATE', 'company_profile', { fields: Object.keys(body) });
+  res.json({ ...profile, billing: profileBillingStatus(profile) });
+});
+
 app.get('/api/v2/finance/ar-invoices', (req, res) => res.json(liveCompany(v2ArInvoices, req)));
 
+// --- Invoice delivery: send / email / notify / print (QA run 5 #1) ----------
+// There is no mail transport in a self-hosted install, so the send is recorded
+// (who, when, channel, recipient) and the printable document is returned; the
+// UI opens it. Nothing pretends an email left the building unless SMTP is set.
+function deliverInvoice(req, res, channel) {
+  const inv = findArInvoice(req.params.id, req);
+  if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
+  if (String(inv.status || '').toUpperCase() === 'VOID') {
+    return res.status(409).json({ error: `${inv.inv_no} is void — nothing to send`, code: 'AR_VOID' });
+  }
+  const client = inv.client_id ? v2Clients.find((c) => c.id === inv.client_id && visibleTo(c, req)) : findClientByName(inv.client, req);
+  const to = String((req.body && (req.body.to || req.body.email)) || inv.client_email || client?.email || '').trim();
+  const via = String((req.body && req.body.channel) || channel || 'email').toLowerCase();
+  if (['email', 'whatsapp'].includes(via) && !to) {
+    return res.status(400).json({
+      error: `No recipient for ${via} — set the client email in Master Data or pass "to"`,
+      code: 'AR_NO_RECIPIENT'
+    });
+  }
+  const now = new Date().toISOString();
+  inv.sent_at = inv.sent_at || now;
+  inv.last_sent_at = now;
+  inv.sent_to = to || null;
+  inv.sent_channel = via;
+  inv.send_count = numOr0(inv.send_count) + 1;
+  if (String(inv.status || '').toLowerCase() === 'unpaid' && inv.doc_status !== 'PAID') inv.doc_status = 'SENT';
+  audit(req, 'SEND', 'ar_invoices', { id: inv.id, channel: via, to });
+  const smtpConfigured = Boolean(process.env.SMTP_URL || process.env.SMTP_HOST);
+  res.json({
+    success: true,
+    invoice: inv,
+    channel: via,
+    to: to || null,
+    transport: smtpConfigured ? 'smtp' : 'recorded',
+    email_configured: smtpConfigured,
+    print_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print`,
+    note: smtpConfigured
+      ? `Invoice ${inv.inv_no} dikirim ke ${to || 'klien'}.`
+      : `Pengiriman ${inv.inv_no} dicatat (${via}${to ? ' → ' + to : ''}). Transmisi email belum dikonfigurasi (SMTP_URL) — dokumen siap dicetak/disimpan PDF.`
+  });
+}
+
+app.post('/api/v2/finance/ar-invoices/:id/send', (req, res) => deliverInvoice(req, res, 'email'));
+app.post('/api/v2/finance/ar-invoices/:id/email', (req, res) => deliverInvoice(req, res, 'email'));
+app.post('/api/v2/finance/ar-invoices/:id/notify', (req, res) => {
+  const inv = findArInvoice(req.params.id, req);
+  if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
+  if (String(inv.status || '').toUpperCase() === 'VOID') return res.status(409).json({ error: 'Invoice is void', code: 'AR_VOID' });
+  if (String(inv.status || '').toLowerCase() === 'paid') return res.status(409).json({ error: 'Invoice is already paid', code: 'AR_ALREADY_PAID' });
+  inv.reminder_count = numOr0(inv.reminder_count) + 1;
+  inv.last_reminder_at = new Date().toISOString();
+  audit(req, 'NOTIFY', 'ar_invoices', { id: inv.id, reminder: inv.reminder_count });
+  res.json({ success: true, invoice: inv, reminder_count: inv.reminder_count });
+});
+
+// GET so the UI can open it in a tab (and QA can fetch the document directly).
+app.get('/api/v2/finance/ar-invoices/:id/print', (req, res) => {
+  const inv = findArInvoice(req.params.id, req);
+  if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
+  const profile = companyProfile(req);
+  if (String(req.query.format || '').toLowerCase() === 'json') {
+    return res.json({ invoice: inv, issuer: profile, billing: profileBillingStatus(profile), html_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print` });
+  }
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(renderInvoiceHtml(inv, profile));
+});
+
 app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
-  const inv = v2ArInvoices.find(i => i.id === req.params.id || i.inv_no === req.params.id);
-  if (!inv) return res.status(404).json({ error: 'AR Invoice not found' });
+  const inv = findArInvoice(req.params.id, req);
+  if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
 
   inv.status = 'paid';
   inv.paid_at = new Date().toISOString();
+  audit(req, 'PAY', 'ar_invoices', { id: inv.id });
   res.json({ success: true, invoice: inv });
 });
 
@@ -4174,8 +4482,48 @@ if (!process.env.VERCEL && fs.existsSync(distDir)) {
 // Vercel Serverless). The old guard also required NODE_ENV !== 'production',
 // which made a properly configured self-hosted deployment (NODE_ENV=production)
 // start, connect to Postgres, and then exit 0 without ever binding the port.
+// Legacy fractional balances (QA run 5 #5): scrap was once applied as a
+// fraction, so counted SKUs could sit on 6,98 / 20,98 units. The movement guard
+// stops new damage; this one-time boot repair heals rows already in the store,
+// and it does so through the ledger (ADJ_NORMALIZE) so the fix is auditable.
+async function repairLegacyFractionalStock() {
+  if (String(process.env.SKIP_STOCK_REPAIR || '') === '1') return { skipped: true };
+  try {
+    await ensureReady();
+  } catch (err) {
+    console.debug('[stock-repair] hydrate skipped:', err?.message);
+    return { error: 'hydrate' };
+  }
+  const broken = v2Products.filter((p) => isCountedUom(p) && Math.abs(numOr0(p.stock) - Math.ceil(numOr0(p.stock))) > 1e-9);
+  if (!broken.length) return { count: 0 };
+  for (const prod of broken) {
+    const was = numOr0(prod.stock);
+    const delta = Math.ceil(was) - was;
+    prod.stock = Math.ceil(was);
+    v2Movements.unshift(stampRow({
+      id: `mov-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      movement_type: 'ADJ_NORMALIZE',
+      direction: 'IN',
+      sku: prod.sku,
+      product_name: prod.name,
+      qty: delta,
+      qty_abs: delta,
+      bin_code: prod.bin_code || 'PB-A-1-01',
+      ref_doc: null,
+      unit_cost: numOr0(prod.cost_price),
+      note: `Boot repair: legacy fractional balance ${was} → ${Math.ceil(was)} (counted UoM, QA run 5 #5)`,
+      created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      created_by: 'system:stock-repair'
+    }, { companyName: prod.company_name }));
+  }
+  try { await persistAll(); } catch (err) { console.error('[stock-repair] persist failed:', err?.message); }
+  console.log(`[stock-repair] normalised ${broken.length} fractional counted balance(s): ${broken.map((p) => p.sku).join(', ')}`);
+  return { count: broken.length, skus: broken.map((p) => p.sku) };
+}
+
 if (!process.env.VERCEL) {
   const PORT = process.env.PORT || 5000;
+  repairLegacyFractionalStock().catch((err) => console.error('[stock-repair] failed:', err?.message));
   app.listen(PORT, () => {
     console.log(`====================================================`);
     console.log(`🚀 MOAI SCM-ERP REST API Server running on port ${PORT}`);

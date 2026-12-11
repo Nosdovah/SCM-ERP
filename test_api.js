@@ -455,6 +455,48 @@ async function runSuite() {
       if (Number(afterDeliver.gross_margin_pct) >= 100) throw new Error('margin 100% — COGS not deducted');
     });
 
+    await test('Invoice delivery exists: send + notify + printable document (QA run 5 #1)', async () => {
+      const invoices = listOf(await request('/v2/finance/ar-invoices'));
+      const inv = invoices.filter((a) => String(a.status || '').toUpperCase() !== 'VOID')[0];
+      if (!inv) throw new Error('no AR invoice to deliver — the revenue test should have produced one');
+      const sent = await request(`/v2/finance/ar-invoices/${inv.id}/send`, {
+        method: 'POST',
+        body: JSON.stringify({ channel: 'email', to: 'qa.ar@moai.test' })
+      });
+      if (!sent.success || num0(sent.invoice.send_count) < 1) throw new Error(`send not recorded: ${JSON.stringify(sent).slice(0, 120)}`);
+      if (!sent.invoice.sent_at) throw new Error('send did not stamp sent_at');
+      const noted = await request(`/v2/finance/ar-invoices/${inv.id}/notify`, { method: 'POST', body: '{}' });
+      if (num0(noted.reminder_count) < 1) throw new Error('notify did not record a reminder');
+      const printJson = await request(`/v2/finance/ar-invoices/${inv.id}/print?format=json`);
+      if (!printJson.invoice || !printJson.issuer) throw new Error('print view is missing the invoice or the issuer block');
+      const anonPrint = await fetch(`${BASE_URL}/v2/finance/ar-invoices/${inv.id}/print`);
+      if (anonPrint.status !== 401) throw new Error(`print without token returned ${anonPrint.status}, expected 401`);
+    });
+
+    await test('Billing profile validates PPN and reports missing fields (QA run 5 #2/#4)', async () => {
+      const before = await request('/v2/company/profile');
+      if (!before.billing || typeof before.billing.complete !== 'boolean') throw new Error('profile has no billing completeness flag');
+      const bad = await expectStatus('/v2/company/profile', 400, {
+        method: 'PUT',
+        body: JSON.stringify({ ppn_rate: 150 })
+      });
+      if (bad?.code !== 'PROFILE_BAD_PPN') throw new Error(`expected PROFILE_BAD_PPN, got ${bad?.code}`);
+      const saved = await request('/v2/company/profile', {
+        method: 'PUT',
+        body: JSON.stringify({ legal_name: 'QA BILLING PT', address: 'Jl. QA 1', npwp: '00.000.000.0-000.000', bank_name: 'BCA', bank_account: '0000000000', ppn_enabled: true, ppn_rate: 11 })
+      });
+      if (saved.billing.complete !== true) throw new Error(`profile still incomplete: ${(saved.billing.missing || []).join(',')}`);
+      if (num0(saved.ppn_rate) !== 11) throw new Error(`ppn_rate did not persist (${saved.ppn_rate})`);
+    });
+
+    await test('Legacy fractional counted balances can be normalised via the ledger (QA run 5 #5)', async () => {
+      const dry = await request('/v2/inventory/normalize-counted?dry_run=true', { method: 'POST', body: '{}' });
+      if (dry.dry_run !== true || !Array.isArray(dry.fixes)) throw new Error('normalize-counted did not report a dry run');
+      const balances = listOf((await request('/v2/inventory/balances')).products);
+      const broken = balances.filter((p) => Math.abs(num0(p.stock_on_hand) - Math.round(num0(p.stock_on_hand))) > 1e-9);
+      if (broken.length) throw new Error(`fractional counted stock still present: ${broken.map((p) => `${p.sku}=${p.stock_on_hand}`).join(', ')}`);
+    });
+
     await test('QC action records pass/reject quantities and a timestamp (F2)', async () => {
       const prod = listOf(await request('/v2/master/products')).find((p) => Number(p.cost_price) > 0);
       const po = await request('/v2/scm/purchase-orders', {
