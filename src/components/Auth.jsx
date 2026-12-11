@@ -12,6 +12,16 @@ export default function Auth({ onGoToHelp, onDemoLogin }) {
   const [company, setCompany] = useState('');
   const [role, setRole] = useState('Admin');
   const [existingCompanies, setExistingCompanies] = useState([]);
+  // Quick Demo hands out an admin session without a password, so the button may
+  // only render when the server says demo access is enabled (QA simulasi §6).
+  const [demoAllowed, setDemoAllowed] = useState(false);
+
+  React.useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => setDemoAllowed(d?.checks?.demo_access === 'enabled'))
+      .catch(() => setDemoAllowed(false));
+  }, []);
 
   React.useEffect(() => {
     if (authMode === 'signup') {
@@ -152,7 +162,7 @@ export default function Auth({ onGoToHelp, onDemoLogin }) {
           <button type="submit" className="auth-btn" disabled={authLoading}>
             {authLoading ? 'Loading...' : (authMode === 'login' ? 'Sign In' : authMode === 'signup' ? 'Sign Up' : 'Send Reset Link')}
           </button>
-          {onDemoLogin && (
+          {onDemoLogin && demoAllowed && (
             <button 
               type="button" 
               onClick={() => onDemoLogin({

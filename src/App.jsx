@@ -37,16 +37,38 @@ const VIEW_BY_SLUG = Object.fromEntries(
   Object.entries(ROUTE_SLUGS).map(([view, slug]) => [slug, view])
 );
 
+// A deep link may arrive as "/analytics" (path) or "#/analytics" (hash). Only
+// the hash form used to be understood, so a shared path link rendered the app
+// shell with nothing inside — the "blank page" reported in QA simulasi (B8).
+function slugFromLocation() {
+  if (typeof window === 'undefined') return '';
+  const hash = window.location.hash || '';
+  if (hash) {
+    const parts = hash.replace(/^#\/?/, '').split('/');
+    return '/' + (parts[0] || '');
+  }
+  const path = (window.location.pathname || '/').replace(/\/+$/, '');
+  return path === '' ? '/' : path;
+}
+
 function viewFromLocation() {
   if (typeof window === 'undefined') return 'inventory';
-  const hash = window.location.hash || '';
-  const parts = hash.replace(/^#\/?/, '').split('/');
-  return VIEW_BY_SLUG['/' + (parts[0] || '')] || 'inventory';
+  if (!(window.location.hash || '')) {
+    const path = (window.location.pathname || '/').replace(/\/+$/, '');
+    if (path && path !== '/' && !/^\/api\b/.test(path) && !/\.[a-z0-9]+$/i.test(path)) {
+      return VIEW_BY_SLUG[path] || 'inventory';
+    }
+  }
+  return VIEW_BY_SLUG[slugFromLocation()] || 'inventory';
 }
 
 function featureFromLocation() {
   if (typeof window === 'undefined') return null;
   const hash = window.location.hash || '';
+  if (!hash) {
+    const parts = (window.location.pathname || '/').split('/').filter(Boolean);
+    return parts[1] || null;
+  }
   const parts = hash.replace(/^#\/?/, '').split('/');
   return parts[1] || null;
 }
@@ -109,6 +131,16 @@ function App() {
       localStorage.setItem('moai_auth_token', session.token || session.access_token || '');
     }
   }, [session]);
+
+  // Rewrite "/analytics" → "/#/analytics" once, so later navigation and refresh
+  // behave the same as a hash link.
+  useEffect(() => {
+    if (window.location.hash) return;
+    const path = (window.location.pathname || '/').replace(/\/+$/, '');
+    if (!path || path === '/' || /\.[a-z0-9]+$/i.test(path)) return;
+    const slug = ROUTE_SLUGS[currentView] || '/inventory';
+    window.history.replaceState(null, '', '/' + '#' + slug + (currentFeature ? '/' + currentFeature : ''));
+  }, [currentView, currentFeature]);
 
   useEffect(() => {
     const onHashChange = () => {

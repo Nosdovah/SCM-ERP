@@ -58,6 +58,8 @@ async function checkOrStartServer() {
   }
 }
 
+let sessionCompany = null;
+
 async function test(name, fn) {
   try {
     process.stdout.write(`⏳ Testing: ${name}... `);
@@ -153,17 +155,88 @@ async function runSuite() {
       await expectStatus('/v2/inventory/balances', 401, { headers: { Authorization: 'Bearer garbage_token_xyz' } });
     });
 
-    await test('POST /auth/demo issues a signed moai_sess_ session', async () => {
-      const res = await fetch(`${BASE_URL}/auth/demo`, {
+    await test('Session bootstrap: demo when enabled, real login when disabled', async () => {
+      let data = null;
+      const demo = await fetch(`${BASE_URL}/auth/demo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({})
       });
-      if (!res.ok) throw new Error(`demo login failed: HTTP ${res.status}`);
-      const data = await res.json();
-      token = data?.session?.token;
+      if (demo.ok) {
+        data = await demo.json();
+        console.log('\n   (demo access enabled)');
+      } else if (demo.status === 403 || demo.status === 404) {
+        // Quick Demo is disabled in environments holding real data, so the
+        // suite signs in to its own stable tenant (registered on first run).
+        // A fixed account matters: a fresh tenant per run means no fixtures,
+        // no archived rows and no accumulated state to assert against.
+        const email = 'qa.suite@moai.test';
+        const password = 'QaSuite#2026';
+        const company = 'QA SUITE';
+        await fetch(`${BASE_URL}/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, company_name: company, role: 'Admin' })
+        });
+        const login = await fetch(`${BASE_URL}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        if (!login.ok) throw new Error(`login for the QA tenant failed: HTTP ${login.status}`);
+        data = await login.json();
+        console.log(`\n   (demo disabled — signed in as ${email})`);
+      } else {
+        throw new Error(`unexpected /auth/demo status: HTTP ${demo.status}`);
+      }
+      token = data?.session?.token || data?.token;
       if (!token || !token.startsWith('moai_sess_')) throw new Error('token is not signed by the server');
-      if (!data?.session?.user?.user_metadata?.company_name) throw new Error('session has no company_name');
+      sessionCompany = data?.session?.user?.user_metadata?.company_name || data?.user?.user_metadata?.company_name || null;
+      if (!sessionCompany) throw new Error('session has no company_name');
+    });
+
+    // Fixtures: a brand-new tenant starts empty, so the suite provisions the
+    // minimum dataset instead of depending on demo seed rows.
+    await test('Fixture bootstrap: products + supplier + BOM for the QA tenant', async () => {
+      const existing = listOf(await request('/v2/master/products'));
+      const have = new Set(existing.map((p) => p.sku));
+      // Rows created before the fixture carried thresholds are re-created, so
+      // the reorder KPI assertion has a real per-SKU value to read.
+      for (const row of existing.filter((p) => /^QA-(CPU|RAM|CASE)-01$/.test(p.sku || ''))) {
+        await request(`/v2/master/products/${row.id}?hard=true`, { method: 'DELETE' });
+        have.delete(row.sku);
+      }
+      const mk = (sku, name, cost, price, stock, serial, reorderPoint) => {
+        if (have.has(sku)) return Promise.resolve();
+        return request('/v2/master/products', {
+          method: 'POST',
+          body: JSON.stringify({ sku, name, uom: 'UNIT', category: 'COMPONENT', cost_price: cost, unit_price: price, stock, is_serial: serial, item_type: 'COMPONENT', reorder_point: reorderPoint, reorder_qty: reorderPoint * 2 })
+        });
+      };
+      await mk('QA-CPU-01', 'QA CPU', 2500000, 3000000, 20, false, 5);
+      await mk('QA-RAM-01', 'QA RAM', 750000, 900000, 60, false, 25);
+      await mk('QA-CASE-01', 'QA Case', 500000, 650000, 10, false, 8);
+      // Idempotent: the tenant is reused between runs, so 409 here is expected.
+      await rawCall('/v2/master/suppliers', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'QA SUPPLIER NUSANTARA', lead_time_days: 7, on_time_rate: '92%' })
+      });
+      await request('/v2/assembly/boms', {
+        method: 'POST',
+        body: JSON.stringify({
+          target_sku: 'QA-PC-01',
+          name: 'QA PC Build',
+          labor_cost: 150000,
+          overhead_cost: 100000,
+          components: [
+            { component_sku: 'QA-CPU-01', qty: 1, scrap_pct: 1 },
+            { component_sku: 'QA-RAM-01', qty: 2, scrap_pct: 0.5 }
+          ]
+        })
+      });
+      const after = listOf(await request('/v2/master/products'));
+      if (after.length < 3) throw new Error('fixtures were not persisted');
+      if (!listOf(await request('/v2/assembly/boms')).length) throw new Error('BOM fixture missing');
     });
 
     await test('GET /auth/me with token → authenticated user', async () => {
@@ -343,6 +416,141 @@ async function runSuite() {
       if (!('labor_cost' in b) || !('overhead_cost' in b)) throw new Error('BOM missing labor_cost/overhead_cost');
     });
 
+    // --- QA simulasi KPI (B1..B8) -------------------------------------------
+    await test('Movement OUT with positive qty REDUCES stock (direction honoured)', async () => {
+      const prods = listOf(await request('/v2/master/products'));
+      const p = prods.find((x) => Number(x.stock) > 2) || prods[0];
+      const before = Number(p.stock) || 0;
+      const out = await request('/v2/inventory/movements', {
+        method: 'POST',
+        body: JSON.stringify({ sku: p.sku, movement_type: 'OUT', qty: 1, note: 'QA direction' })
+      });
+      if (Number(out.qty) >= 0) throw new Error('ledger stored a positive qty for an OUT movement');
+      const after = listOf(await request('/v2/master/products')).find((x) => x.sku === p.sku);
+      if (Number(after.stock) !== before - 1) throw new Error(`stock ${before} -> ${after.stock}, expected ${before - 1}`);
+      await request('/v2/inventory/movements', {
+        method: 'POST',
+        body: JSON.stringify({ sku: p.sku, movement_type: 'IN', qty: 1, note: 'QA direction revert' })
+      });
+    });
+
+    await test('Movement rejects qty 0 and unknown type', async () => {
+      const p = listOf(await request('/v2/master/products'))[0];
+      await expectStatus('/v2/inventory/movements', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: p.sku, movement_type: 'OUT', qty: 0 })
+      });
+      await expectStatus('/v2/inventory/movements', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: p.sku, movement_type: 'TELEPORT', qty: 1 })
+      });
+    });
+
+    await test('Delivery note derives from the SO (client, value) and issues stock', async () => {
+      const prods = listOf(await request('/v2/master/products'));
+      const p = prods.find((x) => Number(x.stock) > 3 && Number(x.unit_price) > 0) || prods[0];
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          client_name: 'QA CLIENT SJ',
+          items: [{ sku: p.sku, qty: 2, unit_price: Number(p.unit_price) }]
+        })
+      });
+      if (!so?.id) throw new Error('SO not created');
+      const expected = 2 * Number(p.unit_price);
+      const before = Number(p.stock) || 0;
+      const res = await request('/v2/outbound/delivery-notes', {
+        method: 'POST',
+        body: JSON.stringify({ so_number: so.so_number, driver_name: 'QA Driver' })
+      });
+      const sj = res.delivery_note;
+      if (!sj) throw new Error('delivery note not created');
+      if (sj.so_number !== so.so_number) throw new Error(`SJ says ${sj.so_number}, SO is ${so.so_number}`);
+      if (sj.client_name !== 'QA CLIENT SJ') throw new Error(`SJ client ${sj.client_name} is not the SO client`);
+      if (Number(sj.total) !== expected) throw new Error(`SJ total ${sj.total}, expected ${expected}`);
+      if (Number(res.invoice.amount) !== expected) throw new Error(`AR amount ${res.invoice.amount}, expected ${expected}`);
+      if (res.invoice.id === sj.id) throw new Error('AR invoice reuses the SJ id');
+      const after = listOf(await request('/v2/master/products')).find((x) => x.sku === p.sku);
+      if (Number(after.stock) !== before - 2) throw new Error(`GI did not reduce stock (${before} -> ${after.stock})`);
+      await expectStatus('/v2/outbound/delivery-notes', 404, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ so_number: 'SO-TIDAK-ADA' })
+      });
+    });
+
+    await test('VOID documents are excluded from KPIs (unless include_void=true)', async () => {
+      const p = listOf(await request('/v2/master/products'))[0];
+      const po = await request('/v2/scm/purchase-orders', {
+        method: 'POST',
+        body: JSON.stringify({ supplier_name: 'QA VOID SUPPLIER', items: [{ sku: p.sku, qty: 1, unit_price: 1000 }] })
+      });
+      await request(`/v2/scm/purchase-orders/${po.id}`, { method: 'DELETE' });
+      const live = listOf(await request('/v2/scm/purchase-orders'));
+      if (live.some((x) => x.id === po.id)) throw new Error('VOID PO still counted in the KPI list');
+      const all = listOf(await request('/v2/scm/purchase-orders?include_void=true'));
+      if (!all.some((x) => x.id === po.id)) throw new Error('include_void=true does not return the voided PO');
+    });
+
+    await test('Supplier on_time_rate persists (PUT whitelist)', async () => {
+      const created = await request('/v2/master/suppliers', {
+        method: 'POST', body: JSON.stringify({ name: `QA OTIF ${Date.now()}`, lead_time_days: 5 })
+      });
+      await request(`/v2/master/suppliers/${created.id}`, {
+        method: 'PUT', body: JSON.stringify({ on_time_rate: '96%' })
+      });
+      const row = listOf(await request('/v2/master/suppliers')).find((s) => s.id === created.id);
+      if (String(row?.on_time_rate) !== '96%') throw new Error(`on_time_rate not stored (got ${row?.on_time_rate})`);
+    });
+
+    await test('QC gate: GRN creates an inspection, release is one-shot, status PUT is blocked', async () => {
+      const p = listOf(await request('/v2/master/products')).find((x) => Number(x.cost_price) > 0);
+      const po = await request('/v2/scm/purchase-orders', {
+        method: 'POST',
+        body: JSON.stringify({ supplier_name: 'QA QC SUPPLIER', items: [{ sku: p.sku, qty: 2, unit_price: Number(p.cost_price) }] })
+      });
+      const grn = await request('/v2/scm/goods-receipts', {
+        method: 'POST', body: JSON.stringify({ po_number: po.po_number, items: [{ sku: p.sku, qty: 2 }] })
+      });
+      if (!grn.qc_inspection?.id) throw new Error('GRN did not create a QC inspection record');
+      await expectStatus(`/v2/scm/goods-receipts/${grn.id}`, 400, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'QC_RELEASED' })
+      });
+      await request(`/v2/scm/qc-inspections/${grn.gr_number}/action`, {
+        method: 'POST', body: JSON.stringify({ action: 'PASS' })
+      });
+      const inspections = listOf(await request('/v2/scm/qc-inspections')).filter((q) => q.gr_number === grn.gr_number);
+      if (!inspections.length || inspections[0].status !== 'PASSED') throw new Error('inspection not recorded as PASSED');
+      await expectStatus(`/v2/scm/qc-inspections/${grn.gr_number}/action`, 409, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'PASS' })
+      });
+    });
+
+    await test('Assembly honours qty and blocks a build without components', async () => {
+      const boms = listOf(await request('/v2/assembly/boms'));
+      const bom = boms.find((b) => Array.isArray(b.components) && b.components.length);
+      if (!bom) throw new Error('no BOM to test');
+      const target = bom.target_sku || bom.output_sku;
+      await expectStatus('/v2/assembly/orders', 409, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_sku: target, qty: 999999 })
+      });
+      const ok = await request('/v2/assembly/orders', {
+        method: 'POST', body: JSON.stringify({ target_sku: target, qty: 1 })
+      });
+      if (Number(ok.qty_to_build) !== 1) throw new Error(`qty_to_build stored as ${ok.qty_to_build}`);
+    });
+
+    await test('Tenant scope follows the session, not ?company_name', async () => {
+      const rows = listOf(await request('/v2/master/products?company_name=MECHANIC%20JAYA', {
+        headers: { 'X-Company': 'MECHANIC JAYA' }
+      }));
+      const own = String(sessionCompany || '').toUpperCase();
+      const foreign = rows.filter((r) => r.company_name && String(r.company_name).toUpperCase() !== own);
+      if (foreign.length) throw new Error(`leaked ${foreign.length} rows from another tenant`);
+    });
+
     await test('Valuation agrees across endpoints in one batch (drift < 0.5%)', async () => {
       const [products, balances, exec] = await Promise.all([
         request('/v2/master/products'),
@@ -438,15 +646,44 @@ async function runSuite() {
       if (!data?.rtv?.credit_note_no) throw new Error('credit note not issued');
     });
 
-    await test('Credit note reduces the linked AP bill (when a bill exists)', async () => {
-      const bills = listOf(await request('/v2/finance/ap-bills'));
-      if (!bills.length) {
-        console.log('\n   (no AP bill in this tenant — credit-note reduction not exercised)');
-        return;
-      }
-      const credited = bills.find(b => Number(b.credit_applied) > 0);
-      if (!credited) throw new Error('AP bill exists but credit_applied was never recorded');
-      if (!Array.isArray(credited.credits) || !credited.credits.length) throw new Error('credit ledger missing on the bill');
+    await test('Credit note reduces the linked AP bill (PO → GRN → QC → RTV)', async () => {
+      // Build the chain instead of assuming leftovers: an AP bill only appears
+      // after a QC release, and the credit note must reference that PO.
+      const prod = products.find((p) => Number(p.cost_price) > 0) || products[0];
+      const po = await request('/v2/scm/purchase-orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          supplier_name: 'QA SUPPLIER CREDIT',
+          items: [{ sku: prod.sku, qty: 3, unit_price: Number(prod.cost_price) }]
+        })
+      });
+      if (!po?.po_number) throw new Error('PO not created');
+
+      const grn = await request('/v2/scm/goods-receipts', {
+        method: 'POST',
+        body: JSON.stringify({ po_number: po.po_number, items: [{ sku: prod.sku, qty: 3 }] })
+      });
+      if (!grn?.id) throw new Error('GRN not created');
+
+      const released = await request(`/v2/scm/qc-inspections/${grn.gr_number}/action`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'PASS' })
+      });
+      if (!released?.ap_bill) throw new Error('QC release did not create an AP bill');
+
+      const bill = (listOf(await request('/v2/finance/ap-bills')).find((b) => b.po_number === po.po_number));
+      if (!bill) throw new Error('AP bill not linked to the PO');
+
+      const rtv = await request('/v2/scm/rtv', {
+        method: 'POST',
+        body: JSON.stringify({ product_sku: prod.sku, qty: 1, po_number: po.po_number, reason: 'QA credit note' })
+      });
+      const rtvRow = rtv?.rtv || rtv;
+      const shipped = await request(`/v2/scm/rtv/${rtvRow.id}/ship`, { method: 'POST' });
+      if (!shipped?.ap_bill) throw new Error('credit note did not match the AP bill');
+      if (Number(shipped.ap_bill.credit_applied) <= 0) throw new Error('credit_applied not recorded');
+      if (!Array.isArray(shipped.ap_bill.credits) || !shipped.ap_bill.credits.length) throw new Error('credit ledger missing on the bill');
+      if (Number(shipped.ap_bill.amount) >= Number(bill.amount)) throw new Error('bill amount was not reduced by the credit note');
     });
 
     // 8. Atomic RPC endpoints
