@@ -68,6 +68,32 @@ for (const collection of COLLECTIONS) {
   }
 }
 
+// Orphan reference data: a quote that points at a deleted SKU keeps counting as
+// "vendor savings" until it is pruned (QA F4). Runs after the tenant purge.
+const productsRow = await client.query('select data from v2_store where collection = $1', ['products']);
+const quotesRow = await client.query('select data from v2_store where collection = $1', ['vendor_prices']);
+const liveProducts = Array.isArray(productsRow.rows[0]?.data) ? productsRow.rows[0].data : [];
+const quotes = Array.isArray(quotesRow.rows[0]?.data) ? quotesRow.rows[0].data : [];
+const skuSet = new Set(
+  liveProducts.map((p) => `${String(p.company_name || '').toUpperCase()}::${String(p.sku || '')}`)
+);
+const keptQuotes = [];
+const orphanQuotes = [];
+for (const q of quotes) {
+  const key = `${String(q.company_name || '').toUpperCase()}::${String(q.sku || '')}`;
+  if (q.sku && !skuSet.has(key)) orphanQuotes.push(q);
+  else keptQuotes.push(q);
+}
+if (orphanQuotes.length) {
+  await client.query(
+    'update v2_store set data = $2::jsonb, updated_at = now() where collection = $1',
+    ['vendor_prices', JSON.stringify(keptQuotes)]
+  );
+  report.removed.vendor_prices = orphanQuotes.map((q) => ({
+    id: q.id || null, number: q.sku || null, amount: q.price ?? null, company_name: q.company_name || null,
+  }));
+}
+
 const out = path.join(here, '..', 'artifacts', `qa-cleanup-${Date.now()}.json`);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, JSON.stringify(report, null, 2));

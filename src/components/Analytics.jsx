@@ -128,7 +128,7 @@ export default function Analytics({ session, language }) {
     const list = (x) => {
       if (Array.isArray(x)) return x;
       if (!x || typeof x !== 'object') return [];
-      for (const key of ['items', 'data', 'rows', 'quotes', 'results', 'records', 'list']) {
+      for (const key of ['items', 'data', 'rows', 'quotes', 'results', 'records', 'list', 'workers', 'by_day']) {
         if (Array.isArray(x[key])) return x[key];
       }
       return [];
@@ -304,7 +304,14 @@ export default function Analytics({ session, language }) {
     const qcRejectRate = qcDecided ? (qcRejected / qcDecided) * 100 : null;
 
     const openPOs = pos.filter((p) => !['RECEIVED', 'CLOSED', 'CANCELLED', 'COMPLETED'].includes(String(p.status || '').toUpperCase()));
-    const activeCapEx = openPOs.reduce((a, p) => a + num(p.total ?? p.total_amount ?? p.amount), 0);
+    // Server-side total is authoritative; the item roll-up is only a fallback
+    // for rows created before the fix (QA 2.1: a PO without total_amount read 0).
+    const poValue = (p) => {
+      const direct = num(p.total ?? p.total_amount ?? p.amount);
+      if (direct) return direct;
+      return (p.items || []).reduce((a, l) => a + num(l.qty) * num(l.unit_price ?? l.price ?? l.unit_cost), 0);
+    };
+    const activeCapEx = openPOs.reduce((a, p) => a + poValue(p), 0);
 
     // ---------- 8. BOM & assembly ----------
     // Real roll-up: components × cost_price × (1 + scrap_pct) + labor + overhead.
@@ -367,17 +374,30 @@ export default function Analytics({ session, language }) {
         ? median(leadDays)
         : median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at))));
 
-    const doneSO = sos.filter((s) => DONE_STATES.includes(String(s.status || '').toUpperCase())).length;
-    const otrRate = sos.length ? (doneSO / sos.length) * 100 : 0;
-    const perfectOrderRate = (sos.length && qcDecided && orderToDelivery != null)
+    // Fulfilment is measured on delivery notes, never on the SO status: an SO
+    // can be flipped to COMPLETED with nothing shipped, which reported 100%
+    // fulfilment without goods leaving the warehouse (QA 2.5).
+    const deliveredKeys = new Set(
+      dns
+        .filter((d) => String(d.status || '').toUpperCase() === 'DELIVERED')
+        .flatMap((d) => [d.so_id, d.so_number].filter(Boolean))
+    );
+    const deliveredSOs = sos.filter((s) => deliveredKeys.has(s.id) || deliveredKeys.has(s.so_number)).length;
+    const otrRate = sos.length ? (deliveredSOs / sos.length) * 100 : 0;
+    const perfectOrderRate = (deliveredSOs > 0 && qcDecided && orderToDelivery != null)
       ? Math.round((otrRate / 100) * (qcPassRate / 100) * 1000) / 10
       : null;
 
     // ---------- 10. Picking / packing productivity ----------
+    // worker-performance aggregates pick_tasks + pack_tasks + completed assembly
+    // orders per operator; counting only worker_activities showed no workers at
+    // all while pick/pack rows existed (QA 3.3).
     const workerKeys = new Set(workers.map((w) => w.worker_name || w.worker_id || w.staff_name).filter(Boolean));
-    const taskCount = workers.reduce((a, w) => a + (num(w.tasks) || num(w.task_count) || num(w.qty) || 1), 0);
+    const taskCount = workers.reduce((a, w) => a + num(w.tasks_done ?? w.tasks ?? w.task_count), 0);
+    const pickedTotal = workers.reduce((a, w) => a + num(w.picked_qty), 0);
+    const packsTotal = workers.reduce((a, w) => a + num(w.packed_boxes), 0);
     const pickPackTasks = picks.length + packs.length;
-    const productivity = workerKeys.size ? (taskCount || pickPackTasks) / workerKeys.size : 0;
+    const productivity = workerKeys.size ? taskCount / workerKeys.size : null;
 
     // ---------- 11. AR / AP ----------
     const arDays = ars.map((r) => num(r.days_outstanding ?? r.age_days) || daysAgo(r.issue_date || r.created_at));
@@ -410,7 +430,7 @@ export default function Analytics({ session, language }) {
       assemblyCount: rollups.length, assemblyCost, assemblyMin, assemblyMax, assemblySkus: rollups.map((r) => r.sku),
       scrapPct, scrapQty, scrapComponents, scrapComponentTotal, requiredQty,
       orderToDelivery, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
-      productivity, workerCount: workerKeys.size, pickPackTasks,
+      productivity, workerCount: workerKeys.size, pickPackTasks, pickedTotal, packsTotal, deliveredSOs,
       dso, dpo, overdueARCount: overdueAR.length, overdueARValue, arCount: ars.length, apCount: aps.length,
       dataAccuracy, missingSerialFlag,
     });
@@ -492,12 +512,12 @@ export default function Analytics({ session, language }) {
           title: 'Gross Profit',
           value: m.pnlHasRevenue ? formatIDR(m.grossProfit) : '—',
           sub: m.pnlHasRevenue
-            ? `managerial/pnl — pendapatan dari surat jalan terkirim${m.unbilledRevenue ? ` · ${formatIDR(m.unbilledRevenue)} SO belum dikirim` : ''}`
+            ? `managerial/pnl — pendapatan dari SJ DELIVERED${m.unbilledRevenue ? ` · ${formatIDR(m.unbilledRevenue)} SJ terkirim belum delivered` : ''}`
             : 'pnl.gross_revenue = 0 (belum ada pengiriman periode ini)',
           level: m.pnlHasRevenue ? 'info' : 'na',
         },
         { title: 'Net Operating Profit', value: m.pnlHasRevenue ? formatIDR(m.netOperatingProfit) : '—', sub: m.pnlHasRevenue ? 'managerial/pnl.net_operating_profit' : 'Butuh revenue/opex untuk menghitung NOP', level: m.pnlHasRevenue ? (m.netOperatingProfit >= 0 ? 'good' : 'bad') : 'na' },
-        { title: 'Picking/Packing Productivity', value: m.workerCount ? `${fmtNum(m.productivity)} task/pekerja` : '—', sub: m.workerCount ? `managerial/worker-performance — ${m.workerCount} pekerja` : 'Belum ada data pekerja/pick-pack task', level: m.workerCount ? (m.productivity >= 20 ? 'good' : 'warn') : 'na' },
+        { title: 'Picking/Packing Productivity', value: m.workerCount && m.productivity != null ? `${fmtNum(m.productivity)} task/pekerja` : '—', sub: m.workerCount ? `managerial/worker-performance — ${m.workerCount} pekerja · ${fmtNum(m.pickedTotal)} unit dipick · ${fmtNum(m.packsTotal)} box dipack` : 'Belum ada pick/pack task dengan operator', level: m.workerCount && m.productivity != null ? (m.productivity >= 20 ? 'good' : 'warn') : 'na' },
       ],
     },
     {
@@ -614,7 +634,7 @@ export default function Analytics({ session, language }) {
           sub: m.dnCount === 0 ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur` : `${m.soCount} SO → ${m.dnCount} surat jalan`,
           level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
         },
-        { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? 'SO selesai ÷ total SO' : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
+        { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? `${m.deliveredSOs} dari ${m.soCount} SO punya SJ DELIVERED (bukan status SO)` : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
         {
           title: 'Perfect Order Rate',
           value: m.perfectOrderRate == null ? '—' : `${fmtNum(m.perfectOrderRate)}%`,

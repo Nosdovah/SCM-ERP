@@ -419,7 +419,7 @@ async function runSuite() {
     });
 
     // --- QA simulasi Run 2 (F1..F8) ------------------------------------------
-    await test('Revenue is recognised at shipment, not at sales order (F1)', async () => {
+    await test('Revenue is recognised when the delivery note is DELIVERED (F1)', async () => {
       const before = num0((await request('/v2/managerial/pnl')).gross_revenue);
       const prod = listOf(await request('/v2/master/products')).find((p) => Number(p.unit_price) > 0);
       const so = await request('/v2/outbound/sales-orders', {
@@ -428,16 +428,30 @@ async function runSuite() {
       });
       const afterSo = await request('/v2/managerial/pnl');
       if (num0(afterSo.gross_revenue) !== before) throw new Error('a confirmed SO was booked as revenue before shipping');
-      if (so.total > 0 && num0(afterSo.unbilled_revenue) <= 0) throw new Error('unbilled revenue is not reported');
 
-      await request('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify({ so_number: so.so_number }) });
-      const afterSj = await request('/v2/managerial/pnl');
-      if (num0(afterSj.gross_revenue) !== before + Number(so.total)) {
-        throw new Error(`revenue after delivery ${afterSj.gross_revenue}, expected ${before + Number(so.total)}`);
+      const created = await request('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify({ so_number: so.so_number }) });
+      const sj = created.delivery_note;
+      if (String(sj.status).toUpperCase() !== 'DRAFT') throw new Error(`SJ created as ${sj.status}, expected DRAFT`);
+      if (created.invoice) throw new Error('AR invoice issued before the note was delivered');
+      const afterDraft = await request('/v2/managerial/pnl');
+      if (num0(afterDraft.gross_revenue) !== before) throw new Error('a DRAFT delivery note was booked as revenue');
+
+      await request(`/v2/outbound/delivery-notes/${sj.id}/ship`, { method: 'POST' });
+      const afterShip = await request('/v2/managerial/pnl');
+      if (num0(afterShip.gross_revenue) !== before) throw new Error('revenue was recognised at SHIPPED instead of DELIVERED');
+      if (num0(afterShip.unbilled_revenue) <= 0) throw new Error('shipped-but-not-delivered value is not reported as unbilled');
+
+      await request(`/v2/outbound/delivery-notes/${sj.id}/deliver`, { method: 'POST' });
+      const afterDeliver = await request('/v2/managerial/pnl');
+      if (num0(afterDeliver.gross_revenue) !== before + Number(so.total)) {
+        throw new Error(`revenue after delivery ${afterDeliver.gross_revenue}, expected ${before + Number(so.total)}`);
       }
-      if (afterSj.revenue_basis !== 'delivery_notes') throw new Error(`revenue_basis=${afterSj.revenue_basis}`);
-      if (num0(afterSj.cogs) <= 0) throw new Error('COGS still zero after a goods issue');
-      if (Number(afterSj.gross_margin_pct) >= 100) throw new Error('margin 100% — COGS not deducted');
+      if (afterDeliver.revenue_basis !== 'delivery_notes_delivered') throw new Error(`revenue_basis=${afterDeliver.revenue_basis}`);
+      if (num0(afterDeliver.unbilled_revenue) !== Math.max(0, num0(afterShip.unbilled_revenue) - Number(so.total))) {
+        throw new Error(`unbilled revenue did not clear for this note (${afterShip.unbilled_revenue} -> ${afterDeliver.unbilled_revenue})`);
+      }
+      if (num0(afterDeliver.cogs) <= 0) throw new Error('COGS still zero after a goods issue');
+      if (Number(afterDeliver.gross_margin_pct) >= 100) throw new Error('margin 100% — COGS not deducted');
     });
 
     await test('QC action records pass/reject quantities and a timestamp (F2)', async () => {
@@ -525,7 +539,7 @@ async function runSuite() {
       });
     });
 
-    await test('Delivery note derives from the SO (client, value) and issues stock', async () => {
+    await test('Delivery note: DRAFT → SHIPPED moves stock, DELIVERED issues AR from the SJ', async () => {
       const prods = listOf(await request('/v2/master/products'));
       const p = prods.find((x) => Number(x.stock) > 3 && Number(x.unit_price) > 0) || prods[0];
       const so = await request('/v2/outbound/sales-orders', {
@@ -547,10 +561,19 @@ async function runSuite() {
       if (sj.so_number !== so.so_number) throw new Error(`SJ says ${sj.so_number}, SO is ${so.so_number}`);
       if (sj.client_name !== 'QA CLIENT SJ') throw new Error(`SJ client ${sj.client_name} is not the SO client`);
       if (Number(sj.total) !== expected) throw new Error(`SJ total ${sj.total}, expected ${expected}`);
-      if (Number(res.invoice.amount) !== expected) throw new Error(`AR amount ${res.invoice.amount}, expected ${expected}`);
-      if (res.invoice.id === sj.id) throw new Error('AR invoice reuses the SJ id');
-      const after = listOf(await request('/v2/master/products')).find((x) => x.sku === p.sku);
-      if (Number(after.stock) !== before - 2) throw new Error(`GI did not reduce stock (${before} -> ${after.stock})`);
+      const afterDraft = listOf(await request('/v2/master/products')).find((x) => x.sku === p.sku);
+      if (Number(afterDraft.stock) !== before) throw new Error(`a DRAFT note already moved stock (${before} -> ${afterDraft.stock})`);
+
+      // DELIVERED cannot be reached straight from DRAFT.
+      await expectStatus(`/v2/outbound/delivery-notes/${sj.id}/deliver`, 409, { method: 'POST' });
+      await request(`/v2/outbound/delivery-notes/${sj.id}/ship`, { method: 'POST' });
+      const afterShip = listOf(await request('/v2/master/products')).find((x) => x.sku === p.sku);
+      if (Number(afterShip.stock) !== before - 2) throw new Error(`GI did not reduce stock (${before} -> ${afterShip.stock})`);
+
+      const delivered = await request(`/v2/outbound/delivery-notes/${sj.id}/deliver`, { method: 'POST' });
+      if (Number(delivered.invoice?.amount) !== expected) throw new Error(`AR amount ${delivered.invoice?.amount}, expected ${expected}`);
+      if (delivered.invoice.id === sj.id) throw new Error('AR invoice reuses the SJ id');
+      if (delivered.invoice.sj_number !== sj.sj_number) throw new Error('AR invoice is not linked to the delivery note');
       await expectStatus('/v2/outbound/delivery-notes', 404, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ so_number: 'SO-TIDAK-ADA' })
@@ -571,6 +594,7 @@ async function runSuite() {
         method: 'POST', body: JSON.stringify({ so_number: so.so_number })
       });
       const sjNo = res.delivery_note?.sj_number;
+      await request(`/v2/outbound/delivery-notes/${res.delivery_note.id}/ship`, { method: 'POST' });
       const serials = listOf(await request('/v2/inventory/serials'));
       const shipped = serials.filter((s) => s.sku === serialSku.sku && String(s.status).toUpperCase() === 'SHIPPED');
       if (!shipped.length) throw new Error('serial was not marked SHIPPED on delivery');
@@ -639,6 +663,134 @@ async function runSuite() {
         method: 'POST', body: JSON.stringify({ target_sku: target, qty: 1 })
       });
       if (Number(ok.qty_to_build) !== 1) throw new Error(`qty_to_build stored as ${ok.qty_to_build}`);
+    });
+
+    await test('POST /assembly/orders/:id/complete consumes components, books FG at HPP and creates one SN per unit (QA 3.2)', async () => {
+      const boms = listOf(await request('/v2/assembly/boms'));
+      const bom = boms.find((b) => Array.isArray(b.components) && b.components.length);
+      if (!bom) throw new Error('no BOM to test');
+      const target = bom.target_sku || bom.output_sku;
+      const before = listOf(await request('/v2/master/products'));
+      const compStock = {};
+      (bom.components || []).forEach((c) => {
+        const sku = c.component_sku || c.sku;
+        compStock[sku] = Number(before.find((p) => p.sku === sku)?.stock) || 0;
+      });
+      const fgBefore = Number(before.find((p) => p.sku === target)?.stock) || 0;
+
+      const order = await request('/v2/assembly/orders', {
+        method: 'POST',
+        body: JSON.stringify({ target_sku: target, qty: 1 })
+      });
+      const done = await request(`/v2/assembly/orders/${order.id}/complete`, { method: 'POST' });
+      if (!done?.order) throw new Error('POST /complete is not implemented (404 in the bundle)');
+      if (String(done.order.status).toUpperCase() !== 'COMPLETED') throw new Error('order not COMPLETED');
+      if (!(Number(done.hpp_unit) > 0)) throw new Error('finished good HPP was not rolled up');
+
+      const after = listOf(await request('/v2/master/products'));
+      (bom.components || []).forEach((c) => {
+        const sku = c.component_sku || c.sku;
+        const scrap = Number(c.scrap_pct) || 0;
+        const expected = Math.round(Number(c.qty) * (1 + scrap / 100) * 1000) / 1000;
+        const now = Number(after.find((p) => p.sku === sku)?.stock) || 0;
+        const used = Math.round((compStock[sku] - now) * 1000) / 1000;
+        if (used !== expected) throw new Error(`component ${sku} consumed ${used}, expected ${expected} (scrap ${scrap}%)`);
+      });
+      const fgAfter = Number(after.find((p) => p.sku === target)?.stock) || 0;
+      if (fgAfter !== fgBefore + 1) throw new Error(`finished good stock ${fgBefore} -> ${fgAfter}, expected +1`);
+      if (!(Number(after.find((p) => p.sku === target)?.cost_price) > 0)) throw new Error('FG cost_price is 0 — margin KPI would report 100%');
+
+      const serials = listOf(await request('/v2/inventory/serials'))
+        .filter((s) => s.sku === target && s.ref_doc === order.assembly_number);
+      if (serials.length !== 1) throw new Error(`${serials.length} serials for a qty-1 build, expected exactly 1`);
+
+      await expectStatus(`/v2/assembly/orders/${order.id}/complete`, 409, { method: 'POST' });
+    });
+
+    await test('Serials cannot be registered without a document (QA 4.5)', async () => {
+      const p = listOf(await request('/v2/master/products'))[0];
+      await expectStatus('/v2/inventory/serials', 404, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: 'TIDAK-ADA-SKU', serial_no: `SN-X-${Date.now()}`, ref_doc: 'GRN-X' })
+      });
+      await expectStatus('/v2/inventory/serials', 400, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: p.sku, serial_no: `SN-NOREF-${Date.now()}` })
+      });
+      await expectStatus('/v2/inventory/serials', 404, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku: p.sku, serial_no: `SN-BADREF-${Date.now()}`, ref_doc: 'GRN-PALSU-9999' })
+      });
+    });
+
+    await test('Worker performance aggregates pick/pack/assembly tasks (QA 3.3)', async () => {
+      const prods = listOf(await request('/v2/master/products'));
+      const p = prods[0];
+      const picker = `QA Picker ${Date.now() % 100000}`;
+      await request('/v2/outbound/pick-tasks', {
+        method: 'POST',
+        body: JSON.stringify({ product_sku: p.sku, qty: 4, picked_qty: 4, picked_by: picker, status: 'COMPLETED' })
+      });
+      await request('/v2/outbound/pack-tasks', {
+        method: 'POST',
+        body: JSON.stringify({ packed_by: 'QA Packer', packed_boxes: 3 })
+      });
+      const perf = await request('/v2/managerial/worker-performance');
+      if (!perf || typeof perf !== 'object' || Array.isArray(perf)) throw new Error('aggregator did not return an object');
+      if (!Array.isArray(perf.workers) || !perf.workers.length) throw new Error('no workers aggregated');
+      const row = perf.workers.find((w) => w.worker_name === picker);
+      if (!row) throw new Error(`pick task of ${picker} is missing from the aggregate`);
+      if (Number(row.picked_qty) !== 4) throw new Error(`picked_qty ${row.picked_qty}, expected 4`);
+      const packer = perf.workers.find((w) => w.worker_name === 'QA Packer');
+      // The suite tenant is reused across runs, so boxes accumulate.
+      if (!packer || Number(packer.packed_boxes) < 3) throw new Error(`pack task was not aggregated (${packer?.packed_boxes})`);
+      if (!Array.isArray(perf.by_day) || !perf.by_day.length) throw new Error('by_day breakdown missing');
+      if (!(Number(perf.totals?.tasks_done) >= 2)) throw new Error('totals.tasks_done is empty');
+    });
+
+    await test('PO total_amount is computed by the server, not taken from the body (QA 2.1)', async () => {
+      const p = listOf(await request('/v2/master/products')).find((x) => Number(x.cost_price) > 0);
+      const po = await request('/v2/scm/purchase-orders', {
+        method: 'POST',
+        body: JSON.stringify({ supplier_name: 'QA TOTAL SUPPLIER', total: 0, total_amount: 0, items: [{ sku: p.sku, qty: 3, unit_price: 1000 }] })
+      });
+      if (Number(po.total_amount) !== 3000) throw new Error(`total_amount ${po.total_amount}, expected 3000`);
+      if (Number(po.total) !== 3000) throw new Error(`total ${po.total}, expected 3000`);
+    });
+
+    await test('SO status cannot be forced to COMPLETED/DELIVERED by hand (QA 4.3)', async () => {
+      const p = listOf(await request('/v2/master/products')).find((x) => Number(x.unit_price) > 0);
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST', body: JSON.stringify({ client_name: 'QA STATE CLIENT', items: [{ sku: p.sku, qty: 1, unit_price: Number(p.unit_price) }] })
+      });
+      await expectStatus(`/v2/outbound/sales-orders/${so.id}/status`, 409, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'COMPLETED' })
+      });
+      await expectStatus(`/v2/outbound/sales-orders/${so.id}`, 409, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'DELIVERED' })
+      });
+      const held = await request(`/v2/outbound/sales-orders/${so.id}/status`, {
+        method: 'PATCH', body: JSON.stringify({ status: 'ON_HOLD' })
+      });
+      if (String(held.status).toUpperCase() !== 'ON_HOLD') throw new Error('manual statuses are no longer allowed');
+    });
+
+    await test('Delivery note status only moves through pick/ship/deliver (QA 4.3)', async () => {
+      const p = listOf(await request('/v2/master/products')).find((x) => Number(x.stock) > 2 && Number(x.unit_price) > 0);
+      const so = await request('/v2/outbound/sales-orders', {
+        method: 'POST', body: JSON.stringify({ client_name: 'QA SJ STATE', items: [{ sku: p.sku, qty: 1, unit_price: Number(p.unit_price) }] })
+      });
+      const created = await request('/v2/outbound/delivery-notes', { method: 'POST', body: JSON.stringify({ so_number: so.so_number }) });
+      const sj = created.delivery_note;
+      await expectStatus(`/v2/outbound/delivery-notes/${sj.id}`, 409, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'DELIVERED' })
+      });
+      const picked = await request(`/v2/outbound/delivery-notes/${sj.id}/pick`, { method: 'POST' });
+      if (String(picked.delivery_note.status).toUpperCase() !== 'PICKED') throw new Error('pick did not advance the note');
+      await expectStatus(`/v2/outbound/delivery-notes/${sj.id}/deliver`, 409, { method: 'POST' });
     });
 
     await test('Tenant scope follows the session, not ?company_name', async () => {

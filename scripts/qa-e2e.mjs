@@ -93,12 +93,23 @@ r = await call('/v2/assembly/orders', { method: 'POST', body: { target_sku: 'E2E
 const asm = r.json;
 check('assembly honours qty', Number(asm?.qty_to_build) === 2, `qty_to_build=${asm?.qty_to_build}`);
 const cpuBeforeAsm = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-CPU-01').stock;
-r = await call(`/v2/assembly/orders/${asm.id}/complete`, { method: 'PATCH' });
+// POST is what the UI calls; the server used to answer 404 here (QA 3.2).
+r = await call(`/v2/assembly/orders/${asm.id}/complete`, { method: 'POST' });
+const asmDone = r.json;
+check('POST /assembly/orders/:id/complete is implemented', r.status === 200 && Boolean(asmDone?.order), `HTTP ${r.status}`);
+check('completion rolls up a non-zero FG HPP', Number(asmDone?.hpp_unit) > 0, `hpp=${asmDone?.hpp_unit}`);
 const fg = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-PC-01');
+check('FG carries the rolled-up HPP (no 100% margin)', Number(fg?.cost_price) > 0, `cost_price=${fg?.cost_price}`);
+const asmRepeat = await call(`/v2/assembly/orders/${asm.id}/complete`, { method: 'POST' });
+check('double completion refused (409)', asmRepeat.status === 409, `HTTP ${asmRepeat.status} ${asmRepeat.json?.code || ''}`);
 const cpuAfterAsm = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-CPU-01').stock;
 const serials = (await call('/v2/inventory/serials')).json;
 const fgSerials = (Array.isArray(serials) ? serials : []).filter((s) => s.sku === 'E2E-PC-01');
-check('assembly consumes components + produces FG with serials', fg?.stock === 2 && cpuAfterAsm === cpuBeforeAsm - 2 && fgSerials.length === 2, `fg=${fg?.stock} cpu ${cpuBeforeAsm}->${cpuAfterAsm} sn=${fgSerials.length}`);
+// Consumption includes the BOM scrap allowance (CPU 1% → 2 × 1.01 = 2.02).
+const cpuExpected = Math.round((cpuBeforeAsm - 2 * 1.01) * 1000) / 1000;
+check('assembly consumes components (+scrap) + produces FG with one SN per unit',
+  fg?.stock === 2 && Math.abs(cpuAfterAsm - cpuExpected) < 0.001 && fgSerials.length === 2,
+  `fg=${fg?.stock} cpu ${cpuBeforeAsm}->${cpuAfterAsm} (expected ${cpuExpected}) sn=${fgSerials.length}`);
 
 // 7. SO → SJ → AR
 r = await call('/v2/outbound/sales-orders', { method: 'POST', body: { client_name: 'E2E CLIENT', items: [{ sku: 'E2E-PC-01', qty: 1, unit_price: 6000000 }] } });
@@ -110,13 +121,25 @@ r = await call('/v2/outbound/delivery-notes', { method: 'POST', body: { so_numbe
 check('SJ for unknown SO refused (404)', r.status === 404, `HTTP ${r.status} ${r.json?.code || ''}`);
 r = await call('/v2/outbound/delivery-notes', { method: 'POST', body: { so_number: so.so_number } });
 const sj = r.json?.delivery_note;
-const inv = r.json?.invoice;
-const fgAfterSj = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-PC-01');
+const fgAtDraft = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-PC-01');
 check('SJ derives client + value from the SO', sj?.client_name === 'E2E CLIENT' && Number(sj?.total) === 6000000, `client=${sj?.client_name} total=${sj?.total}`);
-check('AR invoice is a separate document with the SJ value', Boolean(inv?.id && inv.id !== sj?.id) && Number(inv?.amount) === 6000000, `inv=${inv?.inv_no} amount=${inv?.amount}`);
-check('delivery issues a GI (stock down)', fgAfterSj?.stock === 1, `fg=${fgAfterSj?.stock}`);
+check('SJ starts as DRAFT (no stock, no invoice)', String(sj?.status).toUpperCase() === 'DRAFT' && !r.json?.invoice && fgAtDraft?.stock === 2, `status=${sj?.status} fg=${fgAtDraft?.stock}`);
+const pnlDraft = (await call('/v2/managerial/pnl')).json;
+check('a DRAFT note is not revenue', Number(pnlDraft.gross_revenue) === Number(pnlBeforeShip.gross_revenue), `rev=${pnlDraft.gross_revenue}`);
+
+const deliverTooEarly = await call(`/v2/outbound/delivery-notes/${sj.id}/deliver`, { method: 'POST' });
+check('DRAFT → DELIVERED refused (409)', deliverTooEarly.status === 409, `HTTP ${deliverTooEarly.status} ${deliverTooEarly.json?.code || ''}`);
+r = await call(`/v2/outbound/delivery-notes/${sj.id}/ship`, { method: 'POST' });
+const fgAfterShip = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2E-PC-01');
+check('SHIPPED issues the GI (stock down)', String(r.json?.delivery_note?.status).toUpperCase() === 'SHIPPED' && fgAfterShip?.stock === 1, `status=${r.json?.delivery_note?.status} fg=${fgAfterShip?.stock}`);
+const pnlShipped = (await call('/v2/managerial/pnl')).json;
+check('SHIPPED is unbilled, not revenue', Number(pnlShipped.gross_revenue) === Number(pnlBeforeShip.gross_revenue) && Number(pnlShipped.unbilled_revenue) >= 6000000, `rev=${pnlShipped.gross_revenue} unbilled=${pnlShipped.unbilled_revenue}`);
+
+r = await call(`/v2/outbound/delivery-notes/${sj.id}/deliver`, { method: 'POST' });
+const inv = r.json?.invoice;
+check('AR invoice is a separate document with the SJ value', Boolean(inv?.id && inv.id !== sj?.id) && Number(inv?.amount) === 6000000 && inv?.sj_number === sj?.sj_number, `inv=${inv?.inv_no} amount=${inv?.amount} sj=${inv?.sj_number}`);
 const pnlPostSj = (await call('/v2/managerial/pnl')).json;
-check('revenue is recognised on shipment with real COGS', pnlPostSj.revenue_basis === 'delivery_notes'
+check('revenue is recognised on DELIVERED with real COGS', pnlPostSj.revenue_basis === 'delivery_notes_delivered'
   && Number(pnlPostSj.gross_revenue) >= 6000000
   && Number(pnlPostSj.cogs) > 0
   && Number(pnlPostSj.gross_margin_pct) < 100,
@@ -133,6 +156,21 @@ const after = (await call('/v2/master/products')).json.find((p) => p.sku === 'E2
 check('OUT movement subtracts stock', Number(r.json?.qty) === -5 && after === before - 5, `${before} -> ${after}, ledger qty=${r.json?.qty}`);
 r = await call('/v2/inventory/movements', { method: 'POST', body: { sku: 'E2E-RAM-01', movement_type: 'OUT', qty: 0 } });
 check('movement qty 0 refused (400)', r.status === 400, `HTTP ${r.status}`);
+
+// 8b. state machine guards + productivity aggregator
+const statusForce = await call(`/v2/outbound/sales-orders/${so.id}/status`, { method: 'PATCH', body: { status: 'COMPLETED' } });
+check('SO cannot be forced to COMPLETED (409)', statusForce.status === 409, `HTTP ${statusForce.status} ${statusForce.json?.code || ''}`);
+const sjPut = await call(`/v2/outbound/delivery-notes/${sj.id}`, { method: 'PUT', body: { status: 'DRAFT' } });
+check('SJ status cannot be rewound via PUT (409)', sjPut.status === 409, `HTTP ${sjPut.status} ${sjPut.json?.code || ''}`);
+
+const pickerName = 'E2E Picker';
+await call('/v2/outbound/pick-tasks', { method: 'POST', body: { product_sku: 'E2E-PC-01', qty: 2, picked_qty: 2, picked_by: pickerName, status: 'COMPLETED' } });
+await call('/v2/outbound/pack-tasks', { method: 'POST', body: { packed_by: 'E2E Packer', packed_boxes: 2 } });
+const perf = (await call('/v2/managerial/worker-performance')).json;
+const pickRow = perf?.workers?.find((w) => w.worker_name === pickerName);
+const packRow = perf?.workers?.find((w) => w.worker_name === 'E2E Packer');
+check('worker-performance aggregates pick + pack tasks', Boolean(pickRow && packRow) && Number(pickRow?.picked_qty) === 2 && Number(packRow?.packed_boxes) === 2,
+  `workers=${perf?.workers?.length} picked=${pickRow?.picked_qty} boxes=${packRow?.packed_boxes}`);
 
 // 9. VOID excluded from KPI lists
 r = await call('/v2/scm/purchase-orders', { method: 'POST', body: { supplier_name: 'E2E VOID', items: [{ sku: 'E2E-RAM-01', qty: 1, unit_price: 750000 }] } });
