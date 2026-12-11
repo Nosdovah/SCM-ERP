@@ -191,6 +191,8 @@ export const apiService = {
     sendARInvoice: (id, data = {}) => fetchJsonStrict(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/send`, { method: 'POST', body: JSON.stringify(data) }),
     notifyARInvoice: (id, data = {}) => fetchJsonStrict(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/notify`, { method: 'POST', body: JSON.stringify(data) }),
     arInvoicePrintData: (id) => fetchJson(`/v2/finance/ar-invoices/${encodeURIComponent(id)}/print?format=json`),
+    // Legacy invoices: fill billing identity/total/due date from master data.
+    repairARBilling: (apply = false) => fetchJsonStrict(`/v2/finance/ar-invoices/repair-billing?dry_run=${apply ? 'false' : 'true'}`, { method: 'POST', body: '{}' }),
     // A new tab cannot send the Authorization header, so the token rides along.
     arInvoicePrintUrl: (id) => {
       const token = getAuthToken() || '';

@@ -60,6 +60,31 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
     return initialArInvoices;
   });
 
+  // Issuer profile for the invoice banner (QA run 6 #2): the tab must say which
+  // billing fields are still empty instead of printing a blank letterhead.
+  const [issuer, setIssuer] = useState(null);
+  const [repairMsg, setRepairMsg] = useState(null);
+
+  const loadIssuer = () => {
+    apiService.company.profile()
+      .then((p) => { if (p) setIssuer(p); })
+      .catch((err) => console.debug('[finance] profile:', err?.message));
+  };
+
+  const handleRepairInvoices = async () => {
+    setRepairMsg(null);
+    try {
+      const dry = await apiService.finance.repairARBilling(false);
+      if (!dry?.count) { setRepairMsg({ type: 'success', text: 'Semua faktur sudah lengkap — tidak ada yang perlu diperbaiki.' }); return; }
+      if (!window.confirm(`${dry.count} faktur lama akan dilengkapi (alamat/NPWP dari master klien, total, jatuh tempo unpaid). Lanjutkan?`)) return;
+      const res = await apiService.finance.repairARBilling(true);
+      await reloadInvoices();
+      setRepairMsg({ type: 'success', text: `${res?.count || 0} faktur lama diperbarui.` });
+    } catch (err) {
+      setRepairMsg({ type: 'error', text: err?.message || 'Gagal memperbaiki data faktur lama.' });
+    }
+  };
+
   // REST API Mount Fetch + live re-fetch (SSE)
   const loadFinance = () => {
     apiService.finance.getAPBills().then(data => {
@@ -82,6 +107,7 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
     });
   };
   useEffect(loadFinance, []);
+  useEffect(loadIssuer, []);
   useLiveData(loadFinance, ['ap_bills', 'ar_invoices', 'payments']);
 
   const handlePayBill = (billId) => {
@@ -341,6 +367,30 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
       {/* ========================================================================= */}
       {activeTab === 'ar' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {issuer?.billing && !issuer.billing.complete && (
+            <div id="ar-billing-warning" style={{ backgroundColor: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', padding: '0.75rem 0.9rem', borderRadius: '0.5rem', fontSize: '0.82rem', display: 'flex', gap: '0.6rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <span>
+                Profil faktur belum lengkap: <strong>{(issuer.billing.missing || []).join(', ')}</strong> — invoice akan tercetak tanpa kop/rekening. Lengkapi di <strong>Settings → Faktur &amp; PPN</strong>.
+              </span>
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <button
+              id="btn-repair-invoices"
+              onClick={handleRepairInvoices}
+              style={{ backgroundColor: '#0f766e', color: '#fff', border: 'none', padding: '0.45rem 0.9rem', borderRadius: '0.4rem', fontSize: '0.78rem', fontWeight: '700', cursor: 'pointer' }}
+            >
+              Lengkapi data faktur lama
+            </button>
+            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              Mengisi alamat/NPWP dari master klien, total, dan jatuh tempo faktur yang belum dibayar.
+            </span>
+          </div>
+          {repairMsg && (
+            <div id="ar-repair-msg" style={{ padding: '0.6rem 0.9rem', borderRadius: '0.5rem', fontSize: '0.8rem', fontWeight: '600', backgroundColor: repairMsg.type === 'error' ? '#fef2f2' : '#ecfdf5', color: repairMsg.type === 'error' ? '#b91c1c' : '#047857', border: `1px solid ${repairMsg.type === 'error' ? '#fecaca' : '#a7f3d0'}` }}>
+              {repairMsg.text}
+            </div>
+          )}
           {arMsg && (
             <div id="ar-msg" style={{ backgroundColor: arMsg.type === 'error' ? '#fef2f2' : '#ecfdf5', border: `1px solid ${arMsg.type === 'error' ? '#fecaca' : '#a7f3d0'}`, color: arMsg.type === 'error' ? '#b91c1c' : '#047857', padding: '0.7rem 0.9rem', borderRadius: '0.5rem', fontSize: '0.82rem', fontWeight: '600' }}>
               {arMsg.text}
@@ -376,6 +426,11 @@ export default function FinanceV2({ language, activeFeature, onFeatureChange }) 
                     <td style={{ padding: '0.75rem 1rem' }}>
                       <div>{inv.due_date}</div>
                       <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{inv.term || 'NET 30'}{inv.term_days != null ? ` · ${inv.term_days} hari` : ''}</div>
+                      {inv.term_mismatch && (
+                        <div style={{ fontSize: '0.68rem', color: '#b45309', fontWeight: '600' }} title="Termin di master klien berbeda — jalankan 'Lengkapi data faktur lama'">
+                          ⚠ klien: {inv.client_term}
+                        </div>
+                      )}
                     </td>
                     <td style={{ padding: '0.75rem 1rem' }}>
                       <div style={{ fontWeight: '700' }}>{formatIDR(total)}</div>

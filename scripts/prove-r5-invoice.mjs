@@ -146,6 +146,57 @@ check('printable invoice (HTML) shows both NPWP, bank account, PPN line and clie
 const noToken = await call(`/v2/finance/ar-invoices/${inv?.id}/print`, { auth: false, raw: true });
 check('print without token is refused (401)', noToken.status === 401, `HTTP ${noToken.status}`);
 
+// 11b. Legacy invoices: identity/total/due date come from master data (run 6 #2/#4)
+const LEGACY = `R5 LEGACY ${stamp}`;
+r = await call('/v2/master/clients', {
+  method: 'POST',
+  body: { name: LEGACY, segment: 'retail', contact: 'Tono', phone: '0811-0000-0000', email: 'ap@legacy.test', payment_terms: 'NET 30' },
+});
+const legacyClient = r.json?.client || r.json;
+r = await call('/v2/outbound/sales-orders', { method: 'POST', body: { client_name: LEGACY, items: [{ sku: SKU, qty: 1, unit_price: 7000000 }] } });
+const soLegacy = r.json;
+r = await call('/v2/outbound/delivery-notes', { method: 'POST', body: { so_number: soLegacy?.so_number } });
+const sjLegacy = r.json?.delivery_note;
+await call(`/v2/outbound/delivery-notes/${sjLegacy?.id}/ship`, { method: 'POST' });
+r = await call(`/v2/outbound/delivery-notes/${sjLegacy?.id}/deliver`, { method: 'POST' });
+const legacyInv = r.json?.invoice;
+check('invoice issued before the client had NPWP/address has empty identity', legacyInv?.client_npwp === '' && legacyInv?.client_address === '',
+  `npwp='${legacyInv?.client_npwp}' addr='${legacyInv?.client_address}'`);
+
+const legacyPut = await call(`/v2/master/clients/${legacyClient?.id}`, {
+  method: 'PUT',
+  body: { npwp: '05.111.222.3-444.000', billing_address: 'Jl. Legacy 9, Bandung', payment_terms: 'NET 14' },
+});
+check('client master update accepted', legacyPut.status === 200 && legacyPut.json?.npwp === '05.111.222.3-444.000',
+  `HTTP ${legacyPut.status} id=${legacyClient?.id} npwp=${legacyPut.json?.npwp} body=${JSON.stringify(legacyPut.json).slice(0, 140)}`);
+const listed = (await call('/v2/finance/ar-invoices')).json || [];
+const legacyRow = listed.find((x) => x.id === legacyInv?.id);
+check('listing fills the missing identity from the client master', legacyRow?.client_npwp === '05.111.222.3-444.000'
+  && String(legacyRow?.client_address || '').includes('Legacy 9') && legacyRow?.identity_from_master === true,
+  `npwp=${legacyRow?.client_npwp} addr=${legacyRow?.client_address} from_master=${legacyRow?.identity_from_master}`);
+
+check('the list flags the term mismatch instead of hiding it', legacyRow?.term_mismatch === true && legacyRow?.client_term === 'NET 14',
+  `mismatch=${legacyRow?.term_mismatch} client_term=${legacyRow?.client_term} invoice_term=${legacyRow?.term}`);
+
+const legacyPrint = await call(`/v2/finance/ar-invoices/${legacyInv?.id}/print?format=json`);
+check('print view inherits the master identity too', legacyPrint.json?.invoice?.client_npwp === '05.111.222.3-444.000', `npwp=${legacyPrint.json?.invoice?.client_npwp}`);
+
+r = await call('/v2/finance/ar-invoices/repair-billing?dry_run=true', { method: 'POST', body: {} });
+const legChange = (r.json?.changes || []).find((c) => c.inv_no === legacyInv?.inv_no);
+check('repair-billing finds the invoice and proposes due date from client term', r.status === 200 && r.json?.dry_run === true
+  && Boolean(legChange) && legChange.patch.client_npwp === '05.111.222.3-444.000'
+  && legChange.patch.term_days === 14,
+  `count=${r.json?.count} patch=${JSON.stringify(legChange?.patch || {})}`);
+
+r = await call('/v2/finance/ar-invoices/repair-billing?dry_run=false', { method: 'POST', body: {} });
+const after = (await call('/v2/finance/ar-invoices')).json || [];
+const fixed = after.find((x) => x.id === legacyInv?.id);
+const fixedDue = Math.round((new Date(fixed?.due_date).getTime() - new Date(fixed?.issue_date).getTime()) / 86400000);
+check('repair-billing persists identity + NET 14 due date on the unpaid invoice', r.status === 200
+  && fixed?.client_npwp === '05.111.222.3-444.000' && Number(fixed?.term_days) === 14 && fixedDue === 14
+  && typeof fixed?.total === 'number',
+  `npwp=${fixed?.client_npwp} due=${fixed?.due_date} (${fixedDue}d) total=${fixed?.total} applied=${r.json?.count}`);
+
 // 12. Legacy decimal balances can be repaired through the ledger (#5)
 r = await call('/v2/inventory/normalize-counted?dry_run=true', { method: 'POST', body: {} });
 check('normalize-counted reports decimals without touching stock', r.status === 200
