@@ -101,6 +101,18 @@ const main = async () => {
   const still = (list3.json || []).some((b) => b.target_sku === target);
   check('BOM tetap ada setelah dipakai assembly order', still, target);
 
+  // 3a) A single assembly order must be readable by id and by number, and must
+  //     not leak across tenants.
+  const detail = await call('GET', `/v2/assembly/orders/${order.json?.id}`, undefined, token);
+  check('Assembly order detail by id answers 200', detail.status === 200 && detail.json?.id === order.json?.id,
+    `status ${detail.status}`);
+  const byNumber = await call('GET', `/v2/assembly/orders/${order.json?.assembly_number}`, undefined, token);
+  check('Assembly order detail by number answers 200', byNumber.status === 200,
+    `status ${byNumber.status} ${order.json?.assembly_number}`);
+  const otherDetail = await call('GET', `/v2/assembly/orders/${order.json?.id}`, undefined, null);
+  check('Assembly order detail without a session is refused', otherDetail.status === 401,
+    `status ${otherDetail.status}`);
+
   // 3b) The restored E2E-PC-01 recipe must reproduce the documented HPP: three
   //     components (950k + 700k + 600k) plus 250k labor + 150k overhead = 2.65 jt.
   const hppParts = [
