@@ -2918,6 +2918,17 @@ app.post('/api/v2/assembly/boms', (req, res) => {
 
 app.get('/api/v2/assembly/orders', (req, res) => res.json(scopeCompany(v2AssemblyOrders, req)));
 
+// Detail by id or assembly number: QA could only read the list, so a single order
+// (needed to verify a completed build) answered 404 (retest run 7 §4).
+app.get('/api/v2/assembly/orders/:id', (req, res) => {
+  const key = String(req.params.id || '');
+  const order = v2AssemblyOrders.find((o) => visibleTo(o, req)
+    && (String(o.id) === key || String(o.assembly_number) === key));
+  if (!order) return res.status(404).json({ error: 'Assembly order not found', code: 'ASM_NOT_FOUND' });
+  const bom = findBOM(order.sku, req);
+  return res.json({ ...order, bom: bom || null });
+});
+
 app.post('/api/v2/assembly/orders', (req, res) => {
   // The UI/QA send either qty_to_build or qty; reading only one of them silently
   // turned "build 2" into "build 1" (QA simulasi B6).
