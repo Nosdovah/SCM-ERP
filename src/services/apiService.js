@@ -24,6 +24,14 @@ const getCompanyName = () => {
   }
 };
 
+const periodQuery = ({ from, to } = {}) => {
+  const q = new URLSearchParams();
+  if (from) q.set('from', from);
+  if (to) q.set('to', to);
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
+
 const withCompany = (url) => {
   const c = getCompanyName();
   if (!c) return url;
@@ -248,9 +256,11 @@ export const apiService = {
 
   // Modul 6: Managerial, Billing & Analytics (executive dashboard, P&L, worker KPIs)
   managerial: {
-    getExecutiveDashboard: () => fetchJson('/v2/managerial/executive-dashboard'),
-    getPnl: () => fetchJson('/v2/managerial/pnl'),
-    getWorkerPerformance: () => fetchJson('/v2/managerial/worker-performance')
+    // `{from,to}` narrows the same reporting basis on the server, so the UI never
+    // recomputes P&L locally (QA Modul 6 F1/F4).
+    getExecutiveDashboard: (params = {}) => fetchJson(`/v2/managerial/executive-dashboard${periodQuery(params)}`),
+    getPnl: (params = {}) => fetchJson(`/v2/managerial/pnl${periodQuery(params)}`),
+    getWorkerPerformance: (params = {}) => fetchJson(`/v2/managerial/worker-performance${periodQuery(params)}`)
   },
 
   // Activity feed for the TopNav notification bell.

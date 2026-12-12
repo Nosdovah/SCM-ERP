@@ -4398,20 +4398,41 @@ registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2Warra
 
 // One P&L basis for every endpoint that reports revenue/profit, so the
 // dashboard and /managerial/pnl can never disagree (QA simulasi: 29,17% vs 23%).
-function pnlSnapshot(req) {
+// Period filter for the managerial reports (QA Modul 6 F4): the old payload said
+// "Periode Berjalan" while summing the whole history. `?from=YYYY-MM-DD&to=...`
+// narrows the same basis; without it the response is labelled as all history.
+function reportingRange(req) {
+  const from = String(req?.query?.from || '').slice(0, 10) || null;
+  const to = String(req?.query?.to || '').slice(0, 10) || null;
+  if (!from && !to) return null;
+  return { from, to };
+}
+
+function inReportingRange(value, range) {
+  if (!range) return true;
+  const day = String(value || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  if (range.from && day < range.from) return false;
+  if (range.to && day > range.to) return false;
+  return true;
+}
+
+function pnlSnapshot(req, range = null) {
   // Revenue is recognised when goods leave the warehouse, not when the order is
   // confirmed: an SO alone gave gross_profit = revenue and a 100% margin, i.e.
   // profit booked before shipping, invoicing, and COGS (QA F1).
   // Definition of done (QA run 3 §6): revenue only grows once a delivery note is
   // DELIVERED. A note that is merely shipped is unbilled revenue, and a confirmed
   // SO is neither — it used to be counted as shipped the moment it was created.
-  const notes = liveCompany(v2DeliveryNotes, req);
+  const notes = liveCompany(v2DeliveryNotes, req)
+    .filter((d) => inReportingRange(d.delivered_at || d.shipped_at || d.created_at || d.sj_date, range));
   const byStatus = (status) => notes
     .filter((d) => String(d.status || '').toUpperCase() === status)
     .reduce((sum, d) => sum + numOr0(d.total ?? d.total_amount), 0);
   const delivered = byStatus('DELIVERED');
   const shippedOnly = byStatus('SHIPPED');
   const invoiced = liveCompany(v2ArInvoices, req)
+    .filter((a) => inReportingRange(a.issue_date || a.created_at, range))
     .reduce((sum, a) => sum + numOr0(a.amount ?? a.total), 0);
   // Legacy instances may hold invoices without a DELIVERED note; AR is the
   // fallback basis, never the primary one.
@@ -4422,7 +4443,8 @@ function pnlSnapshot(req) {
     .filter((d) => String(d.status || '').toUpperCase() === 'DELIVERED')
     .map((d) => d.sj_number));
   const giRows = liveCompany(v2Movements, req)
-    .filter((m) => String(m.movement_type).toUpperCase() === 'GI');
+    .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
+    .filter((m) => inReportingRange(m.created_at || m.date, range));
   const taggedGi = giRows.filter((m) => deliveredSjs.has(m.ref_doc));
   // Tagged movements win; untagged ones are only used when nothing is tagged
   // (rows created before ref_doc was stored).
@@ -4433,7 +4455,13 @@ function pnlSnapshot(req) {
   const grossProfit = revenue - cogs;
   const marginPct = revenue > 0 ? Number(((grossProfit / revenue) * 100).toFixed(2)) : null;
   const revenueBasis = delivered > 0 ? 'delivery_notes_delivered' : (invoiced > 0 ? 'ar_invoices' : 'none');
-  return { revenue, cogs, grossProfit, marginPct, unbilled, shippedOnly, revenueBasis };
+  // Warranty claims carry their own estimate; the margin card used to claim it was
+  // deducted while the value was a hardcoded 0 (QA Modul 6 F3).
+  const warranty = liveCompany(v2WarrantyTickets, req)
+    .filter((w) => String(w.status || '').toUpperCase() !== 'REJECTED')
+    .filter((w) => inReportingRange(w.opened_at || w.created_at, range))
+    .reduce((sum, w) => sum + numOr0(w.cost_estimate ?? w.repair_cost), 0);
+  return { revenue, cogs, grossProfit, marginPct, unbilled, shippedOnly, revenueBasis, warranty };
 }
 
 app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
@@ -4441,7 +4469,8 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
   const po = liveCompany(v2PurchaseOrders, req);
   const sales = liveCompany(v2SalesOrders, req);
   const totalValuation = calculateTotalValuation(products);
-  const pnl = pnlSnapshot(req);
+  const range = reportingRange(req);
+  const pnl = pnlSnapshot(req, range);
   const { revenue: totalSales, marginPct: grossMarginPct, unbilled } = pnl;
   res.json({
     currency: 'IDR',
@@ -4451,6 +4480,8 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
     gross_margin_pct: grossMarginPct,
     revenue_basis: pnl.revenueBasis,
     unbilled_revenue: unbilled,
+    warranty_service_deduction: pnl.warranty,
+    period: { from: range?.from || null, to: range?.to || null, label: range ? `${range.from || 'awal'} s/d ${range.to || 'kini'}` : 'Seluruh riwayat' },
     total_skus: products.length,
     active_sales_orders: sales.length,
     active_purchase_orders: po.length
@@ -4461,9 +4492,11 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
   // Productivity must come from the tasks that already exist (QA 3.3). The
   // worker_activities collection is empty in a real tenant, so reading it
   // reported "no workers" while pick/pack tasks were sitting in the database.
+  const range = reportingRange(req);
   const perWorker = new Map();
   const perDay = new Map();
   const dayOf = (v) => String(v || '').substring(0, 10) || null;
+  const inRange = (v) => (range ? inReportingRange(dayOf(v), range) : true);
 
   const record = (name, date, { tasks = 1, picked = 0, boxes = 0, units = 0 }) => {
     const worker = String(name || '').trim();
@@ -4494,20 +4527,21 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
   for (const t of scopeCompany(v2PickTasks, req)) {
     const status = String(t.status || '').toUpperCase();
     const done = /COMPLETED|DONE|PICKED/.test(status) || (numOr0(t.qty) > 0 && numOr0(t.picked_qty) >= numOr0(t.qty));
-    if (!done) continue;
+    if (!done || !inRange(t.completed_at || t.created_at)) continue;
     record(t.picked_by || t.assigned_to || t.worker_name, dayOf(t.completed_at || t.created_at), {
       picked: numOr0(t.picked_qty) || numOr0(t.qty)
     });
   }
 
   for (const t of scopeCompany(v2PackTasks, req)) {
+    if (!inRange(t.completed_at || t.created_at)) continue;
     record(t.packed_by || t.worker_name, dayOf(t.completed_at || t.created_at), {
       boxes: numOr0(t.packed_boxes ?? t.box_count) || 1
     });
   }
 
   for (const a of scopeCompany(v2AssemblyOrders, req)) {
-    if (String(a.status || '').toUpperCase() !== 'COMPLETED') continue;
+    if (String(a.status || '').toUpperCase() !== 'COMPLETED' || !inRange(a.completed_at)) continue;
     record(a.completed_by || a.created_by, dayOf(a.completed_at), {
       units: numOr0(a.qty_built ?? a.qty_to_build)
     });
@@ -4515,6 +4549,7 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
 
   // Legacy worker_activities rows still count, they are simply not the only source.
   for (const w of scopeCompany(v2WorkerActivities, req)) {
+    if (!inRange(w.date || w.created_at)) continue;
     record(w.worker_name || w.worker_id || w.staff_name, dayOf(w.date || w.created_at), {
       tasks: numOr0(w.tasks ?? w.task_count) || 1,
       units: numOr0(w.output_qty)
@@ -4538,6 +4573,7 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
 
   res.json({
     generated_at: new Date().toISOString(),
+    period: { from: range?.from || null, to: range?.to || null, label: range ? `${range.from || 'awal'} s/d ${range.to || 'kini'}` : 'Seluruh riwayat' },
     sources: ['pick_tasks', 'pack_tasks', 'assembly_orders', 'worker_activities'],
     totals: {
       workers: workers.length,
@@ -4554,9 +4590,12 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
 app.get('/api/v2/managerial/pnl', (req, res) => {
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,
   // bukan persentase tetap 80% (P4). Basis yang sama dipakai executive-dashboard.
-  const { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis } = pnlSnapshot(req);
+  const range = reportingRange(req);
+  const { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis, warranty } = pnlSnapshot(req, range);
+  const netOperating = grossProfit - warranty;
   res.json({
-    period: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
+    period: range ? `${range.from || 'awal'} s/d ${range.to || 'kini'}` : 'Seluruh riwayat',
+    period_range: { from: range?.from || null, to: range?.to || null },
     currency: 'IDR',
     gross_revenue: revenue,
     cogs,
@@ -4565,8 +4604,9 @@ app.get('/api/v2/managerial/pnl', (req, res) => {
     revenue_basis: revenueBasis,
     unbilled_revenue: unbilled,
     operating_expenses: 0,
-    warranty_service_deduction: 0,
-    net_operating_profit: grossProfit
+    warranty_service_deduction: warranty,
+    net_operating_profit: netOperating,
+    net_operating_margin_pct: revenue > 0 ? Number(((netOperating / revenue) * 100).toFixed(2)) : null
   });
 });
 
