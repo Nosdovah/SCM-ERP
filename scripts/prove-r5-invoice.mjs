@@ -203,6 +203,16 @@ check('normalize-counted reports decimals without touching stock', r.status === 
   && r.json?.dry_run === true && Number(r.json?.count) === 0,
   `HTTP ${r.status} count=${r.json?.count}`);
 
+// 12. Tax is derived on update too (QA run 7 #1): a client-supplied total must
+//     not win over DPP x rate, otherwise PPN had to be PUT by hand.
+r = await call(`/v2/finance/ar-invoices/${inv?.id}`, { method: 'PUT', body: { tax_rate: 12, total: 1 } });
+const dppAfter = Number(r.json?.dpp || inv?.dpp || 0);
+const expectedTax12 = Math.round(dppAfter * 0.12);
+check('PUT tax_rate recomputes tax_amount from DPP', r.status === 200 && Number(r.json?.tax_amount) === expectedTax12,
+  `HTTP ${r.status} dpp=${dppAfter} tax=${r.json?.tax_amount} expected=${expectedTax12}`);
+check('client-supplied total is ignored, total = DPP + PPN',
+  Number(r.json?.total) === dppAfter + expectedTax12, `total=${r.json?.total} expected=${dppAfter + expectedTax12}`);
+
 const failed = results.filter((x) => !x.ok);
 console.log('\n====================================================');
 console.log(`  run-5 checks: ${results.length}   passed: ${results.length - failed.length}   failed: ${failed.length}`);
