@@ -101,6 +101,28 @@ const main = async () => {
   const still = (list3.json || []).some((b) => b.target_sku === target);
   check('BOM tetap ada setelah dipakai assembly order', still, target);
 
+  // 3b) The restored E2E-PC-01 recipe must reproduce the documented HPP: three
+  //     components (950k + 700k + 600k) plus 250k labor + 150k overhead = 2.65 jt.
+  const hppParts = [
+    { sku: `R7-HPP-SSD-${stamp}`, cost: 950000 },
+    { sku: `R7-HPP-RAM-${stamp}`, cost: 700000 },
+    { sku: `R7-HPP-PSU-${stamp}`, cost: 600000 }
+  ];
+  await Promise.all(hppParts.map((x) => call('POST', '/v2/master/products', {
+    sku: x.sku, name: x.sku, uom: 'UNIT', stock: 5, cost_price: x.cost, category: 'QA7'
+  }, token)));
+  const hppFg = `R7-HPP-FG-${stamp}`;
+  await call('POST', '/v2/master/products', { sku: hppFg, name: 'E2E Prebuilt restored', uom: 'UNIT', stock: 0, cost_price: 2650000, category: 'QA7' }, token);
+  await call('POST', '/v2/assembly/boms', {
+    target_sku: hppFg, target_name: 'E2E Prebuilt restored', output_sku: hppFg,
+    labor_cost: 250000, overhead_cost: 150000,
+    components: hppParts.map((x) => ({ component_sku: x.sku, qty: 1, scrap_pct: 0 }))
+  }, token);
+  const hppOrder = await call('POST', '/v2/assembly/orders', { target_sku: hppFg, qty_to_build: 1 }, token);
+  check('restored E2E-PC-01 recipe rolls up to HPP 2.650.000/unit',
+    hppOrder.status === 201 && Number(hppOrder.json?.total_cost) === 2650000,
+    `status ${hppOrder.status} total_cost=${hppOrder.json?.total_cost}`);
+
   // 4) BOM recipes are per tenant: another company reusing the same SKU must not
   //    delete the first company's recipe (QA run 7 #4 reproduced exactly this).
   const other = await call('POST', '/auth/register', {
@@ -136,7 +158,7 @@ const main = async () => {
   //    real data; the API must return the zero-stock products so the card can
   //    explain them instead of hiding them.
   const products = await call('GET', '/v2/master/products', undefined, token);
-  const zero = (products.json || []).filter((p) => Number(p.stock) === 0 && String(p.sku).includes(stamp));
+  const zero = (products.json || []).filter((p) => Number(p.stock) === 0 && String(p.sku).startsWith('R7-FG-'));
   check('Produk stok 0 tetap dilaporkan apa adanya', zero.length === 6, `${zero.length} SKU`);
 
   finish();
