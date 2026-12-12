@@ -95,7 +95,10 @@ Vercel deployment (`https://scm-erp-pied.vercel.app`) works but is **not durable
 node test_api.js http://127.0.0.1:8090/api        # 75 checks — full API regression gate
 node scripts/qa-e2e.mjs http://127.0.0.1:8090/api # 48 checks — PO→GRN→QC→BOM→assembly→SO→SJ→AR
 node scripts/prove-r1r2r3.mjs <base>/api          # 10 checks — quantities, whole units, VOID archive
-node scripts/prove-r5-invoice.mjs <base>/api      # 23 checks — invoice delivery, billing identity, terms, PPN, repairs
+node scripts/prove-r5-invoice.mjs <base>/api      # 27 checks — invoice delivery, billing identity, terms, PPN, repairs
+node scripts/prove-r7-persistence.mjs <base>/api  # 17 checks — tenant scoping, replace-by-key, durability
+node scripts/prove-r8-managerial.mjs <base>/api    # 22 checks — P&L basis, period filter + INVALID_RANGE, worker, idle capital
+node scripts/prove-r9-analytics-math.mjs <base>/api # 16 checks — KPI maths (no server needed)
 npm test                                          # API suite + store durability + persistence e2e
 ```
 

@@ -179,13 +179,16 @@ export default function ManagerialV2({ language }) {
             <div style={{ backgroundColor: '#ffffff', padding: '1.25rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '600' }}>Total Valuasi Gudang (HPP)</div>
               <div id="mgr-valuation" style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--primary-color)', marginTop: '0.25rem' }}>{formatIDR(dashboard?.total_warehouse_valuation)}</div>
-              <div style={{ fontSize: '0.75rem', color: '#047857', marginTop: '0.25rem' }}>Berdasarkan {dashboard?.total_skus ?? 0} SKU aktif</div>
+              <div style={{ fontSize: '0.75rem', color: '#047857', marginTop: '0.25rem' }}>Berdasarkan {dashboard?.total_skus ?? 0} SKU aktif · posisi saat ini</div>
             </div>
 
             <div style={{ backgroundColor: '#ffffff', padding: '1.25rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '600' }}>Pendapatan Terkirim</div>
               <div id="mgr-revenue" style={{ fontSize: '1.5rem', fontWeight: '800', color: '#047857', marginTop: '0.25rem' }}>{formatIDR(revenue)}</div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>Basis: {basis} · {dashboard?.active_sales_orders ?? 0} SO aktif</div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>Basis: {basis}</div>
+              <div id="mgr-so-split" style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
+                {`${dashboard?.active_sales_orders ?? 0} SO aktif: ${dashboard?.delivered_sales_orders ?? 0} terkirim · ${dashboard?.open_sales_orders ?? 0} belum terkirim`}
+              </div>
               {unbilled > 0 && (
                 <div style={{ fontSize: '0.75rem', color: '#d97706', marginTop: '0.15rem' }}>Belum ditagih (SJ SHIPPED): {formatIDR(unbilled)}</div>
               )}
@@ -194,7 +197,7 @@ export default function ManagerialV2({ language }) {
             <div style={{ backgroundColor: '#ffffff', padding: '1.25rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '600' }}>Modal Tertahan (Idle Capital)</div>
               <div id="mgr-idle" style={{ fontSize: '1.5rem', fontWeight: '800', color: '#dc2626', marginTop: '0.25rem' }}>{formatIDR(dashboard?.idle_capital)}</div>
-              <div style={{ fontSize: '0.75rem', color: '#dc2626', marginTop: '0.25rem' }}>Komponen &gt; 90 hari tanpa penjualan</div>
+              <div style={{ fontSize: '0.75rem', color: '#dc2626', marginTop: '0.25rem' }}>Komponen &gt; 90 hari tanpa penjualan · posisi saat ini</div>
             </div>
 
             <div style={{ backgroundColor: '#ffffff', padding: '1.25rem', borderRadius: '0.75rem', border: '1px solid var(--border-color)' }}>
@@ -211,6 +214,7 @@ export default function ManagerialV2({ language }) {
           <div style={{ backgroundColor: '#f8fafc', border: '1px solid var(--border-color)', borderRadius: '0.5rem', padding: '0.75rem 1rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
             Angka di halaman ini dibaca langsung dari <code>GET /api/v2/managerial/pnl</code> dan <code>executive-dashboard</code> untuk periode <b>{periodLabel}</b>.
             Pendapatan diakui saat surat jalan berstatus DELIVERED; COGS berasal dari ledger barang keluar (GI).
+            Kartu <b>Valuasi Gudang</b> dan <b>Idle Capital</b> adalah posisi stok saat ini, tidak ikut filter periode.
           </div>
         </div>
       )}
