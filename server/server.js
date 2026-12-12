@@ -3931,7 +3931,7 @@ function renderInvoiceHtml(inv, profile) {
       </div>
     </div>
 
-    <div class="note"><b>Catatan.</b> ${escapeHtml(profile?.invoice_note || 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer.')}</div>
+    <div class="note"><b>Catatan.</b> ${escapeHtml(profile?.invoice_note || 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer dan kirim bukti transfer ke bagian keuangan.')}</div>
 
     <div class="sig">
       <div>Dibuat oleh — ${escapeHtml(distributor)}</div>
