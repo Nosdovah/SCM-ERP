@@ -146,6 +146,21 @@ check('printable invoice (HTML) shows both NPWP, bank account, PPN line and clie
 const noToken = await call(`/v2/finance/ar-invoices/${inv?.id}/print`, { auth: false, raw: true });
 check('print without token is refused (401)', noToken.status === 401, `HTTP ${noToken.status}`);
 
+// 11a. Payment note copy (QA retest run 7 #7): the older sentence stored in a
+// tenant profile must be upgraded, while a custom note stays untouched.
+const LEGACY_NOTE = 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer.';
+await call('/v2/company/profile', { method: 'PUT', body: { invoice_note: LEGACY_NOTE } });
+const upgradedPrint = await call(`/v2/finance/ar-invoices/${inv?.id}/print?token=${encodeURIComponent(token)}`, { auth: false, raw: true });
+check('legacy payment note is upgraded to the transfer-proof sentence',
+  upgradedPrint.text.includes('kirim bukti transfer ke bagian keuangan'),
+  `contains_new=${upgradedPrint.text.includes('kirim bukti transfer ke bagian keuangan')}`);
+
+await call('/v2/company/profile', { method: 'PUT', body: { invoice_note: 'Catatan kustom QA R7.' } });
+const customPrint = await call(`/v2/finance/ar-invoices/${inv?.id}/print?token=${encodeURIComponent(token)}`, { auth: false, raw: true });
+check('a custom payment note is printed verbatim',
+  customPrint.text.includes('Catatan kustom QA R7.') && !customPrint.text.includes('kirim bukti transfer'),
+  `custom=${customPrint.text.includes('Catatan kustom QA R7.')}`);
+
 // 11b. Legacy invoices: identity/total/due date come from master data (run 6 #2/#4)
 const LEGACY = `R5 LEGACY ${stamp}`;
 r = await call('/v2/master/clients', {
