@@ -4872,6 +4872,38 @@ async function repairLegacyFractionalStock() {
 // makes every Σ invoice.total in the KPI a silent NaN (QA run 6). The amounts are
 // derivable, so fill them once at boot; identity and due dates stay a deliberate
 // action (`POST /finance/ar-invoices/repair-billing`).
+// Older sales orders only stored `order_date` (a date), and their delivery notes
+// had no `created_at`, so order-to-delivery had to mix a date with a timestamp and
+// produced negative / unreproducible durations (QA Analytics F2). Backfill a
+// timestamp at 00:00 of the known date and flag it, so every row has a start.
+async function repairLegacyDocumentTimestamps() {
+  if (process.env.SKIP_TIMESTAMP_REPAIR === '1') return { skipped: true };
+  try { await ensureReady(); } catch (err) { return { error: 'hydrate' }; }
+  let fixedSo = 0;
+  for (const so of v2SalesOrders) {
+    if (so.created_at) continue;
+    const day = String(so.order_date || so.so_date || so.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    so.created_at = `${day} 00:00`;
+    so.created_at_backfilled = true;
+    fixedSo += 1;
+  }
+  let fixedSj = 0;
+  for (const sj of v2DeliveryNotes) {
+    if (sj.created_at) continue;
+    const stamp = String(sj.delivered_at || sj.shipped_at || sj.sj_date || sj.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(stamp)) continue;
+    sj.created_at = `${stamp} 00:00`;
+    sj.created_at_backfilled = true;
+    fixedSj += 1;
+  }
+  if (fixedSo || fixedSj) {
+    try { await persistAll(); } catch (err) { console.error('[timestamp-repair] persist failed:', err?.message); }
+    console.log(`[timestamp-repair] filled created_at on ${fixedSo} sales order(s) and ${fixedSj} delivery note(s)`);
+  }
+  return { sales_orders: fixedSo, delivery_notes: fixedSj };
+}
+
 async function repairLegacyInvoiceTotals() {
   try { await ensureReady(); } catch (err) { return { error: 'hydrate' }; }
   const broken = v2ArInvoices.filter((a) => a.total == null || a.dpp == null || a.tax_amount == null || a.balance == null);
@@ -4896,6 +4928,7 @@ if (!process.env.VERCEL) {
   const PORT = process.env.PORT || 5000;
   repairLegacyFractionalStock().catch((err) => console.error('[stock-repair] failed:', err?.message));
   repairLegacyInvoiceTotals().catch((err) => console.error('[invoice-repair] failed:', err?.message));
+  repairLegacyDocumentTimestamps().catch((err) => console.error('[timestamp-repair] failed:', err?.message));
   app.listen(PORT, () => {
     console.log(`====================================================`);
     console.log(`🚀 MOAI SCM-ERP REST API Server running on port ${PORT}`);

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Activity, AlertTriangle, Package, RefreshCw, Radio, Coins, Boxes, Truck, Database, ShieldAlert } from 'lucide-react';
 import { apiService } from '../services/apiService';
+import { scrapMetrics, isLowStock, dataAccuracyPercent, parseAppTimestamp } from '../utils/kpiMath';
 import { isLiveConnected, lastLiveEventAt } from '../services/live';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 
@@ -32,6 +33,9 @@ const avg = (arr) => {
 };
 
 const toMs = (d) => (d ? new Date(d).getTime() : 0);
+// Timestamp normalisation lives in utils/kpiMath.js (unit-tested): timezone-less
+// API stamps are UTC wall clock, which is what makes OTD reproducible (F2).
+const toAppMs = parseAppTimestamp;
 const daysBetween = (a, b) => (a && b ? Math.max(0, (toMs(b) - toMs(a)) / 86400000) : 0);
 // Sub-day lead times are the normal case in a warehouse, so print minutes under
 // an hour instead of rounding 3 minutes down to "0 jam" (QA run 7 #6).
@@ -71,9 +75,9 @@ function Badge({ level }) {
   );
 }
 
-function KpiCard({ title, value, sub, level = 'info' }) {
+function KpiCard({ title, value, sub, level = 'info', testId }) {
   return (
-    <div className="portlet" style={{ padding: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', minWidth: 0 }}>
+    <div id={testId} className="portlet" style={{ padding: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', minWidth: 0 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
         <div style={{ fontSize: '0.72rem', fontWeight: '600', color: 'var(--text-main)', lineHeight: '1.3' }}>{title}</div>
         <Badge level={level} />
@@ -258,9 +262,10 @@ export default function Analytics({ session, language }) {
     // ---------- 5. Reorder watch ----------
     const thresholdOf = (p) => num(p.reorder_point) || num(p.min_stock) || DEFAULT_REORDER_POINT;
     const defaultThresholdSkus = merged.filter((p) => !(num(p.reorder_point) || num(p.min_stock))).length;
-    // Strictly below: stock sitting exactly on the threshold is not "low"
-    // (QA F8 — MB 10/10 and PSU 12/12 were counted as low stock).
-    const lowStock = merged.filter((p) => p.stock < thresholdOf(p));
+    // Inclusive on purpose: stock sitting exactly on the reorder point already
+    // has to be reordered, and the list of SKUs at `<=` was one longer than the
+    // card (QA Analytics F3). Every "low stock" figure uses this rule now.
+    const lowStock = merged.filter((p) => isLowStock(p, thresholdOf(p)));
     const reorderValue = lowStock.reduce((a, p) => a + Math.max(0, thresholdOf(p) - p.stock) * num(p.cost_price), 0);
 
     // ---------- 6. Serial traceability (units, not SKUs) ----------
@@ -349,21 +354,14 @@ export default function Analytics({ session, language }) {
 
     // Scrap is stored per component as scrap_pct — the old code read scrap_qty /
     // waste_qty, which do not exist, so it always reported 0% (QA K-09).
-    let scrapWeighted = 0;
-    let requiredQty = 0;
-    let scrapComponents = 0;
-    boms.forEach((b) => {
-      (b.components || b.items || []).forEach((c) => {
-        const qty = num(c.qty ?? c.qty_required);
-        const pct = num(c.scrap_pct);
-        requiredQty += qty;
-        scrapWeighted += qty * pct;
-        if (pct > 0) scrapComponents += 1;
-      });
-    });
-    const scrapPct = requiredQty > 0 ? scrapWeighted / requiredQty : null;
-    const scrapQty = scrapPct != null ? (requiredQty * scrapPct) / 100 : 0;
-    const scrapComponentTotal = boms.reduce((a, b) => a + ((b.components || b.items || []).length), 0);
+    // Weighted percentage; the helper is unit-tested because the card used to
+    // print the raw ratio (0,11% instead of 10,94%) — QA Analytics F1.
+    const scrap = scrapMetrics(boms);
+    const scrapPct = scrap.pct;
+    const scrapQty = scrap.qty;
+    const requiredQty = scrap.requiredQty;
+    const scrapComponents = scrap.components;
+    const scrapComponentTotal = scrap.componentTotal;
 
     // ---------- 9. Outbound lead time & service level ----------
     const soById = new Map(sos.map((s) => [s.id, s]));
@@ -373,35 +371,69 @@ export default function Analytics({ session, language }) {
     // Order-to-Delivery is measured per DELIVERED note (SO dibuat → SJ delivered).
     // A DRAFT note has not been delivered, and counting it made "2 SO → 1 SJ"
     // read like every SO had shipped (QA R4).
+    let otdSkipped = 0;
+    let otdDateOnly = 0;
+    const leadDateDays = [];
     dns.forEach((dn) => {
       if (String(dn.status || '').toUpperCase() !== 'DELIVERED') return;
       const so = soById.get(dn.so_id) || soByNo.get(dn.so_number);
       // Older rows only carry order_date / sj_date, so fall back to those before
       // giving up on the measurement entirely.
-      const start = so?.created_at || so?.order_date || so?.so_date || dn.so_date || dn.created_at;
+      const rawStart = so?.created_at || so?.order_date || so?.so_date || dn.so_date || dn.created_at;
       const end = dn.delivered_at || dn.shipped_at || dn.created_at;
-      if (start && end) {
-        leadDays.push(daysBetween(start, end));
-        leadHours.push(Math.max(0, (toMs(end) - toMs(start)) / 3600000));
+      // A backfilled created_at is 00:00 of the known date: it cannot support an
+      // hour-level duration, so those pairs are measured in calendar days and the
+      // card says so instead of printing an invented number of hours (F2).
+      const dateOnlyStart = !rawStart || so?.created_at_backfilled === true || /^\d{4}-\d{2}-\d{2}$/.test(String(rawStart).trim());
+      const startDay = String(rawStart || '').slice(0, 10);
+      const endDay = String(end || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(startDay) && /^\d{4}-\d{2}-\d{2}$/.test(endDay)) {
+        const dayDelta = (Date.parse(`${endDay}T00:00:00Z`) - Date.parse(`${startDay}T00:00:00Z`)) / 86400000;
+        if (dayDelta >= 0) leadDateDays.push(dayDelta);
       }
+      if (dateOnlyStart) { otdDateOnly += 1; return; }
+      const startMs = toAppMs(rawStart);
+      const endMs = toAppMs(end);
+      if (startMs == null || endMs == null) { otdSkipped += 1; return; }
+      const deltaMs = endMs - startMs;
+      // Some stamps are stored to the minute, so a delivery can look a few
+      // seconds "earlier" than the order. Anything up to a minute is truncation,
+      // a larger negative gap is a legacy data defect and is skipped, not clamped.
+      if (deltaMs < -60000) { otdSkipped += 1; return; }
+      const hours = Math.max(0, deltaMs) / 3600000;
+      leadDays.push(hours / 24);
+      leadHours.push(hours);
     });
     // No delivered note means no lead time: dividing zero was rendered as
     // "0 hari · Optimal" (QA F6). Null renders as n/a instead.
     // Days alone collapse same-day shipments to "0 hari" and lose the signal
     // (QA run 7 #6): keep the hour-level median so the card can show jam.
-    let orderToDeliveryHours = leadHours.length ? median(leadHours) : null;
-    const orderToDelivery = leadDays.length
-      ? median(leadDays)
-      : (sos.some((s) => s.delivered_at || s.completed_at)
-        ? median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at || s.order_date, s.delivered_at || s.completed_at)))
-        : null);
-    if (orderToDeliveryHours == null && leadDays.length === 0) {
-      const fallbackHours = sos
-        .filter((s) => s.delivered_at || s.completed_at)
-        .map((s) => Math.max(0, (toMs(s.delivered_at || s.completed_at) - toMs(s.created_at || s.order_date)) / 3600000))
-        .filter((h) => Number.isFinite(h));
-      if (fallbackHours.length) orderToDeliveryHours = median(fallbackHours);
-    }
+    // Fallback for tenants whose delivery notes carry no usable timestamp: use the
+    // SO's own delivered_at, with the same date-only rule.
+    const soFallback = (leadHours.length || leadDateDays.length) ? [] : sos.filter((s) => s.delivered_at || s.completed_at);
+    const fallbackHours = [];
+    const fallbackDays = [];
+    soFallback.forEach((s) => {
+      const start = s.created_at;
+      const end = s.delivered_at || s.completed_at;
+      const startDay = String(start || s.order_date || '').slice(0, 10);
+      const endDay = String(end || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(startDay) && /^\d{4}-\d{2}-\d{2}$/.test(endDay)) {
+        fallbackDays.push((Date.parse(`${endDay}T00:00:00Z`) - Date.parse(`${startDay}T00:00:00Z`)) / 86400000);
+      }
+      const dateOnly = !start || s.created_at_backfilled === true || /^\d{4}-\d{2}-\d{2}$/.test(String(start).trim());
+      if (dateOnly) return;
+      const ms = toAppMs(end) - toAppMs(start);
+      if (Number.isFinite(ms) && ms >= -60000) fallbackHours.push(Math.max(0, ms) / 3600000);
+    });
+    const hoursAll = leadHours.concat(fallbackHours);
+    const daysAll = leadDateDays.concat(fallbackDays);
+    // Hours are only reported when at least one pair has real timestamps on both
+    // ends; otherwise the card reports calendar days and says so.
+    const orderToDeliveryHours = hoursAll.length ? median(hoursAll) : null;
+    const orderToDelivery = hoursAll.length ? median(hoursAll) / 24 : (daysAll.length ? median(daysAll) : null);
+    const otdDateBasis = hoursAll.length === 0 && daysAll.length > 0;
+    const otdPairs = hoursAll.length || daysAll.length;
 
     // Fulfilment is measured on delivery notes, never on the SO status: an SO
     // can be flipped to COMPLETED with nothing shipped, which reported 100%
@@ -437,9 +469,8 @@ export default function Analytics({ session, language }) {
     const overdueARValue = overdueAR.reduce((a, r) => a + num(r.balance ?? r.outstanding ?? r.total), 0);
 
     // ---------- 12. Master data accuracy ----------
-    const requiredFields = ['sku', 'name', 'uom', 'category', 'cost_price', 'unit_price'];
-    const complete = merged.filter((p) => requiredFields.every((f) => p[f] !== undefined && p[f] !== null && p[f] !== '')).length;
-    const dataAccuracy = merged.length ? (complete / merged.length) * 100 : 0;
+    // Zero cost/price counts as incomplete (QA Analytics F4).
+    const dataAccuracy = dataAccuracyPercent(merged);
     const missingSerialFlag = merged.filter((p) => !('is_serial' in p)).length;
 
     setMetrics({
@@ -460,7 +491,7 @@ export default function Analytics({ session, language }) {
       assemblyCount: rollups.length, assemblyCost, assemblyMin, assemblyMax, assemblySkus: rollups.map((r) => r.sku),
       scrapPct, scrapQty, scrapComponents, scrapComponentTotal, requiredQty,
       orderToDelivery,
-      orderToDeliveryHours, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
+      orderToDeliveryHours, otdPairs, otdSkipped, otdDateBasis, otdDateOnly, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
       productivity, workerCount: workerKeys.size, pickPackTasks, pickedTotal, packsTotal, deliveredSOs,
       dso, dpo, overdueARCount: overdueAR.length, overdueARValue, arCount: ars.length, apCount: aps.length,
       dataAccuracy, missingSerialFlag,
@@ -597,7 +628,7 @@ export default function Analytics({ session, language }) {
       icon: <AlertTriangle size={17} color="#4338ca" />,
       note: 'Pengadaan: reorder, harga vendor, kualitas barang masuk',
       cards: [
-        { title: 'Low Stock / Reorder', value: m.productCount ? `${m.lowStockCount} SKU` : '—',          sub: m.lowStockSkus.length
+        { testId: 'kpi-low-stock', title: 'Low Stock / Reorder', value: m.productCount ? `${m.lowStockCount} SKU` : '—',          sub: m.lowStockSkus.length
             ? `Contoh: ${m.lowStockSkus.join(', ')}${m.zeroStockCount ? ` · ${m.zeroStockCount} SKU stok 0 (habis dipakai produksi)` : ''}`
             : 'Tidak ada SKU di bawah ambang reorder', level: m.productCount ? (m.lowStockCount === 0 ? 'good' : m.lowStockCount <= 3 ? 'warn' : 'bad') : 'na' },
         {
@@ -644,6 +675,7 @@ export default function Analytics({ session, language }) {
           level: m.assemblyCost == null ? 'na' : 'info',
         },
         {
+          testId: 'kpi-scrap',
           title: 'Scrap / First-Pass Yield',
           value: m.scrapPct == null ? '—' : `${fmtNum(m.scrapPct, 2)}%`,
           sub: m.scrapPct == null
@@ -662,13 +694,16 @@ export default function Analytics({ session, language }) {
       note: 'Kecepatan kirim & akurasi pesanan',
       cards: [
         {
+          testId: 'kpi-otd',
           title: 'Order-to-Delivery',
           value: m.orderToDelivery == null && m.orderToDeliveryHours == null
             ? '—'
             : formatLeadTime(m.orderToDeliveryHours, m.orderToDelivery),
           sub: m.dnCount === 0
             ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur`
-            : `Median SO dibuat → SJ DELIVERED · ${m.dnCount} SJ untuk ${m.soCount} SO · ${m.deliveredSOs} SO sudah DELIVERED${m.orderToDeliveryHours != null && m.orderToDeliveryHours < 24 ? ' · semua di hari yang sama, jadi diukur dalam menit/jam' : ''}`,
+            : (m.otdDateBasis
+              ? `Median tanggal SO dibuat → SJ DELIVERED · ${m.otdPairs} pasangan (basis tanggal: created_at historis tidak tersedia)${m.otdSkipped ? ` · ${m.otdSkipped} dilewati` : ''}`
+              : `Median SO dibuat → SJ DELIVERED · ${m.otdPairs} pasangan dari ${m.dnCount} SJ (${m.soCount} SO)${m.otdDateOnly ? ` · ${m.otdDateOnly} pasangan hanya punya tanggal` : ''}${m.otdSkipped ? ` · ${m.otdSkipped} dilewati karena tanggal tidak konsisten` : ''}${m.orderToDeliveryHours != null && m.orderToDeliveryHours < 24 ? ' · diukur dalam menit/jam' : ''}`),
           level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
         },
         { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? `${m.deliveredSOs} dari ${m.soCount} SO punya SJ DELIVERED (bukan status SO)` : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
@@ -699,7 +734,7 @@ export default function Analytics({ session, language }) {
       icon: <Database size={17} color="#4338ca" />,
       note: 'Kualitas data yang menopang semua KPI di atas',
       cards: [
-        { title: 'Data Accuracy', value: m.productCount ? `${fmtNum(m.dataAccuracy)}%` : '—', sub: `${m.productCount} produk — sku/name/uom/category/cost/price lengkap`, level: m.productCount ? (m.dataAccuracy >= 95 ? 'good' : m.dataAccuracy >= 80 ? 'warn' : 'bad') : 'na' },
+        { testId: 'kpi-data-accuracy', title: 'Data Accuracy', value: m.productCount ? `${fmtNum(m.dataAccuracy)}%` : '—', sub: `${m.productCount} produk — sku/name/uom/category terisi dan cost/price > 0`, level: m.productCount ? (m.dataAccuracy >= 95 ? 'good' : m.dataAccuracy >= 80 ? 'warn' : 'bad') : 'na' },
         { title: 'Serial Flag Coverage', value: m.productCount ? `${fmtNum(((m.productCount - m.missingSerialFlag) / m.productCount) * 100)}%` : '—', sub: `${m.missingSerialFlag} produk tanpa flag is_serial`, level: m.productCount ? (m.missingSerialFlag === 0 ? 'good' : 'warn') : 'na' },
       ],
     },
