@@ -1845,7 +1845,7 @@ function registerMasterEntityCrud(cfg) {
 // module + feature has a full create/read/update/delete surface. Identity keys
 // are never overwritten on update. Transactions void (status=VOID) rather than
 // hard-delete so the ledger keeps its audit trail ("saldo ⇄ mutasi").
-function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, guard }) {
+function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, guard, afterUpdate }) {
   const findOne = (id) => arr.find(x => idKeys.some(k => String(x[k]) === String(id)));
   const entity = route.replace('/api/v2/', '').replace(/\//g, '_');
 
@@ -1863,6 +1863,9 @@ function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, 
       if (blocked) return res.status(blocked.status).json(blocked.body);
     }
     Object.assign(cur, body, { updated_at: new Date().toISOString() });
+    // Derived fields are recomputed after the merge so a client can never leave
+    // an invoice with a rate but no amount (or a total that ignores the tax).
+    if (typeof afterUpdate === 'function') afterUpdate(cur, req);
     audit(req, 'UPDATE', entity, { id: findOne(req.params.id)?.[idKeys[0]], fields: Object.keys(body) });
     res.json(cur);
   });
@@ -3532,6 +3535,52 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[ch]));
 
+// --- Invoicing rules (format review: PPN fixed 12%, bank block, no internal cost) ---
+// PPN is fixed for every sales invoice; a tenant may still override it explicitly
+// through company settings (ppn_rate > 0), otherwise 12% applies.
+const INVOICE_PPN_RATE = 12;
+const INVOICE_BANK = { name: 'BCA', account: '8820 1234 5678' };
+
+// PPN is fixed at 12% for every sales invoice. A tenant that explicitly turns
+// PPN on with its own rate keeps that rate; anything else (including the legacy
+// seeded ppn_rate=11 with ppn_enabled=false) falls back to the fixed 12%.
+function invoiceTaxRate(profile) {
+  if (profile && profile.ppn_enabled === true) {
+    const configured = numOr0(profile.ppn_rate);
+    if (configured > 0) return configured;
+  }
+  return INVOICE_PPN_RATE;
+}
+
+function invoiceBank(profile) {
+  const bank = String(profile?.bank_name || '').trim();
+  const account = String(profile?.bank_account || '').trim();
+  return {
+    distributor: String(profile?.legal_name || '').trim(),
+    bank: bank || INVOICE_BANK.name,
+    account: account || INVOICE_BANK.account,
+    isDefaultAccount: !account
+  };
+}
+
+// Tax is always derived on the server: dpp x rate, total = dpp + tax. The client
+// may send any numbers, they are overwritten (QA: PUT tax_rate alone used to
+// leave tax_amount 0 and total unchanged).
+function applyInvoiceTax(inv) {
+  if (!inv) return inv;
+  const dpp = numOr0(inv.dpp ?? inv.amount);
+  const rate = numOr0(inv.tax_rate) > 0 ? numOr0(inv.tax_rate) : INVOICE_PPN_RATE;
+  const tax = Math.round((dpp * rate) / 100);
+  inv.dpp = dpp;
+  inv.amount = dpp;
+  inv.tax_rate = rate;
+  inv.tax_amount = tax;
+  inv.tax_note = `PPN ${rate}%`;
+  inv.total = dpp + tax;
+  if (String(inv.status || '').toLowerCase() !== 'paid') inv.balance = inv.total;
+  return inv;
+}
+
 function findArInvoice(idOrNo, req) {
   return v2ArInvoices.find((a) => (a.id === idOrNo || a.inv_no === idOrNo) && visibleTo(a, req)) || null;
 }
@@ -3546,9 +3595,13 @@ function arBillingView(inv, req) {
     ? v2Clients.find((c) => c.id === inv.client_id && visibleTo(c, req))
     : findClientByName(inv.client, req);
   const dpp = numOr0(inv.dpp ?? inv.amount);
-  const rate = numOr0(inv.tax_rate);
-  const tax = inv.tax_amount != null ? numOr0(inv.tax_amount) : Math.round((dpp * rate) / 100);
-  const total = inv.total != null ? numOr0(inv.total) : dpp + tax;
+  const rate = numOr0(inv.tax_rate) > 0 ? numOr0(inv.tax_rate) : INVOICE_PPN_RATE;
+  // A stored 0 means the invoice predates the fixed PPN rule: the document must
+  // still bill the tax it prints, so derive it instead of echoing the 0.
+  const storedTax = numOr0(inv.tax_amount);
+  const tax = storedTax > 0 ? storedTax : Math.round((dpp * rate) / 100);
+  const storedTotal = inv.total != null ? numOr0(inv.total) : null;
+  const total = Math.max(storedTotal ?? 0, dpp + tax);
   const paid = ['paid', 'void'].includes(String(inv.status || '').toLowerCase());
   const term = inv.term || client?.payment_terms || 'NET 30';
   const clientDays = parsePaymentTerm(client?.payment_terms);
@@ -3562,7 +3615,7 @@ function arBillingView(inv, req) {
     tax_rate: rate,
     tax_amount: tax,
     total,
-    balance: inv.balance != null ? numOr0(inv.balance) : (paid ? 0 : total),
+    balance: paid ? 0 : Math.max(numOr0(inv.balance), total),
     term,
     client_term: client?.payment_terms || null,
     term_days: invDays,
@@ -3586,10 +3639,13 @@ app.post('/api/v2/finance/ar-invoices/repair-billing', (req, res) => {
     if (!inv.client_address && view.client_address) patch.client_address = view.client_address;
     if (!inv.client_email && view.client_email) patch.client_email = view.client_email;
     if (inv.dpp == null) patch.dpp = view.dpp;
-    if (inv.tax_amount == null) patch.tax_amount = view.tax_amount;
-    if (inv.tax_rate == null) patch.tax_rate = view.tax_rate;
-    if (inv.total == null) patch.total = view.total;
-    if (inv.balance == null) patch.balance = view.balance;
+    // Legacy rows kept tax_rate 0 / tax_amount 0 while the document bills PPN:
+    // bring the stored numbers in line with what the invoice prints.
+    if (numOr0(inv.tax_rate) !== view.tax_rate) patch.tax_rate = view.tax_rate;
+    if (numOr0(inv.tax_amount) !== view.tax_amount) patch.tax_amount = view.tax_amount;
+    if (inv.tax_note !== `PPN ${view.tax_rate}%`) patch.tax_note = `PPN ${view.tax_rate}%`;
+    if (numOr0(inv.total) !== view.total) patch.total = view.total;
+    if (numOr0(inv.balance) !== view.balance) patch.balance = view.balance;
     if (inv.term == null) patch.term = view.term;
     if (inv.term_days == null) patch.term_days = view.term_days;
     // Unpaid invoices still reflect the client's current terms; a paid or void
@@ -3633,7 +3689,7 @@ function createArFromDeliveryNote(sj, req) {
   const term = client?.payment_terms || so?.payment_terms || 'NET 30';
   const termDays = parsePaymentTerm(term) ?? 30;
   const profile = companyProfile(req);
-  const taxRate = profile?.ppn_enabled ? numOr0(profile.ppn_rate) : 0;
+  const taxRate = invoiceTaxRate(profile);
   const taxAmount = Math.round((dpp * taxRate) / 100);
   const issueDate = new Date();
   const dueDate = new Date(issueDate.getTime() + termDays * 86400000);
@@ -3673,95 +3729,221 @@ function createArFromDeliveryNote(sj, req) {
   return { invoice: arInv };
 }
 
-// Printable invoice (HTML) — the missing "send/print" leg of the end-to-end
-// chain (QA run 5 #1). It carries the issuer block, client billing identity,
-// PPN line and bank details (#2, #4).
+// Components for built goods (rakitan) are read from the BOM so the customer
+// copy can carry a specification attachment: SKU + name + qty only, no money.
+function invoiceSpecLines(inv) {
+  const items = Array.isArray(inv.items) ? inv.items : [];
+  const out = [];
+  for (const l of items) {
+    const bom = v2BOMs.find((b) => (b.target_sku || b.output_sku) === l.sku);
+    if (!bom) continue;
+    const comps = (Array.isArray(bom.components) ? bom.components : []).map((c) => {
+      const sku = c.component_sku || c.sku;
+      const product = v2Products.find((p) => p.sku === sku);
+      return { sku, name: product?.name || c.component_name || sku, qty: numOr0(c.qty) };
+    });
+    if (!comps.length) continue;
+    out.push({
+      sku: l.sku,
+      name: l.product_name || bom.product_name || l.sku,
+      units: numOr0(l.qty),
+      comps
+    });
+  }
+  return out;
+}
+
+function renderInvoiceSpecPages(inv) {
+  const specs = invoiceSpecLines(inv);
+  if (!specs.length) return '';
+  return specs.map((s) => {
+    const rows = s.comps.map((c, i) => `
+      <tr><td>${i + 1}</td><td>${escapeHtml(c.name)}</td><td class="mono">${escapeHtml(c.sku)}</td><td class="num">${c.qty}</td></tr>`).join('');
+    const physical = s.comps.reduce((a, c) => a + c.qty, 0);
+    return `
+  <section class="page lampiran">
+    <div class="strip"></div>
+    <div class="top">
+      <div>
+        <div class="brand">${escapeHtml(inv.company_name || '')}</div>
+        <div class="muted tiny">Lampiran spesifikasi rakitan</div>
+      </div>
+      <div class="right">
+        <div class="doclabel">LAMPIRAN</div>
+        <div class="docno">${escapeHtml(inv.inv_no)}</div>
+      </div>
+    </div>
+    <div class="refs">
+      <span>Invoice: <b>${escapeHtml(inv.inv_no)}</b></span>
+      <span>Sales Order: <b>${escapeHtml(inv.so_number || '—')}</b></span>
+      <span>Surat Jalan: <b>${escapeHtml(inv.sj_number || '—')}</b></span>
+      <span>Jumlah unit: <b>${s.units}</b></span>
+    </div>
+    <div class="sechead">Spesifikasi per unit — ${escapeHtml(s.name)}</div>
+    <table>
+      <thead><tr><th style="width:8%">#</th><th style="width:44%">Komponen</th><th style="width:36%">SKU</th><th style="width:12%" class="num">Qty</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <div class="muted" style="margin-top:8px">Total ${physical} unit fisik per rakitan (${physical * s.units} unit untuk ${s.units} rakitan).</div>
+    <div class="note"><b>Keterangan.</b> Lampiran ini bagian tidak terpisahkan dari invoice
+      <b>${escapeHtml(inv.inv_no)}</b> dan hanya memuat spesifikasi barang, bukan nilai transaksi.</div>
+    <div class="foot"><span>${escapeHtml(inv.company_name || '')} · MOAI ERP</span><span>Lampiran ${escapeHtml(inv.inv_no)}</span></div>
+  </section>`;
+  }).join('');
+}
+
+// Printable invoice (HTML, A4) — format v2:
+//   • PPN fixed (default 12%) and a single "Total" line
+//   • compact payment block: distributor, bank, account number (no "a.n.")
+//   • specification of built goods lives on a LAMPIRAN page
+//   • no internal cost (HPP/margin) and no internal document chain on the copy
+//     that goes to the customer
 function renderInvoiceHtml(inv, profile) {
   const lines = Array.isArray(inv.items) ? inv.items : [];
+  const rate = numOr0(inv.tax_rate) > 0 ? numOr0(inv.tax_rate) : INVOICE_PPN_RATE;
+  const dpp = numOr0(inv.dpp ?? inv.amount);
+  const tax = numOr0(inv.tax_amount) > 0 ? numOr0(inv.tax_amount) : Math.round((dpp * rate) / 100);
+  const total = Math.max(numOr0(inv.total ?? 0), dpp + tax);
+  const bank = invoiceBank(profile);
+  const distributor = bank.distributor || inv.company_name || 'Perusahaan';
+  const issuerAddress = [profile?.address, profile?.city, profile?.postal_code].filter(Boolean).join(', ');
   const rows = lines.map((l, i) => `
       <tr>
         <td>${i + 1}</td>
-        <td>${escapeHtml(l.product_name || l.sku)}<div class="muted">${escapeHtml(l.sku)}</div></td>
+        <td><b>${escapeHtml(l.product_name || l.sku)}</b><div class="mono">${escapeHtml(l.sku)}</div>
+          ${invoiceSpecLines(inv).some((s) => s.sku === l.sku) ? '<div class="muted tiny">Spesifikasi rakitan pada lampiran</div>' : ''}</td>
         <td class="num">${numOr0(l.qty)}</td>
         <td class="num">${fmtIDR(l.unit_price)}</td>
         <td class="num">${fmtIDR(numOr0(l.qty) * numOr0(l.unit_price))}</td>
       </tr>`).join('');
-  const bank = [profile?.bank_name, profile?.bank_account, profile?.bank_holder].some((v) => String(v || '').trim())
-    ? `${escapeHtml(profile?.bank_name || '')}<br/>No. Rek: ${escapeHtml(profile?.bank_account || '—')}<br/>a.n. ${escapeHtml(profile?.bank_holder || '—')}`
-    : '<span class="muted">Rekening bank belum diisi (Pengaturan → Faktur)</span>';
-  const issuerAddress = [profile?.address, profile?.city, profile?.postal_code].filter(Boolean).join(', ');
+  const dummy = bank.isDefaultAccount
+    ? '<div class="tiny warn">Nomor rekening contoh (dummy) — atur di Pengaturan → Faktur</div>'
+    : '';
   return `<!doctype html>
 <html lang="id"><head><meta charset="utf-8"/>
-<title>${escapeHtml(inv.inv_no)} — ${escapeHtml(profile?.legal_name || 'Invoice')}</title>
+<title>${escapeHtml(inv.inv_no)} — ${escapeHtml(distributor)}</title>
 <style>
-  body{font-family:Helvetica,Arial,sans-serif;color:#0f172a;margin:32px;font-size:13px}
-  h1{font-size:20px;margin:0 0 4px}
-  .muted{color:#64748b;font-size:11px}
+  @page{size:A4;margin:14mm}
+  *{box-sizing:border-box}
+  body{font-family:Helvetica,Arial,sans-serif;color:#16202e;font-size:12px;line-height:1.5;margin:0}
+  .page{position:relative;min-height:262mm;padding-top:2mm}
+  .page.lampiran{page-break-before:always}
+  .strip{height:5px;background:linear-gradient(90deg,#0f2f4f,#1c5d8a 55%,#2fa3a3);border-radius:3px;margin-bottom:12px}
+  .top{display:flex;justify-content:space-between;align-items:flex-start}
+  .brand{font-size:16px;font-weight:700;letter-spacing:.3px}
+  .tiny{font-size:10px}
+  .muted{color:#64748b;font-size:10.5px}
+  .mono{font-family:"Courier New",monospace;font-size:10px;color:#1c5d8a}
+  .right{text-align:right}
+  .doclabel{font-size:22px;font-weight:800;letter-spacing:.18em;color:#0f2f4f}
+  .docno{font-size:12px;font-weight:700}
+  .badge{display:inline-block;margin-top:5px;padding:2px 8px;border-radius:99px;font-size:9px;font-weight:700;
+    background:#fff4e5;color:#b45309;border:1px solid #fcd9a4}
+  .cards{display:flex;gap:10px;margin-top:14px}
+  .card{flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:9px 11px;background:#fbfcfe}
+  .card h3{margin:0 0 4px;font-size:8.5px;letter-spacing:.14em;text-transform:uppercase;color:#64748b}
+  .card .big{font-size:12px;font-weight:700}
+  table{width:100%;border-collapse:collapse;margin-top:14px}
+  th{background:#0f2f4f;color:#fff;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
+    text-align:left;padding:7px 9px}
+  td{padding:8px 9px;border-bottom:1px solid #e8edf3;vertical-align:top}
+  tbody tr:nth-child(even){background:#f8fafc}
   .num{text-align:right;white-space:nowrap}
-  table{width:100%;border-collapse:collapse;margin-top:18px}
-  th,td{border-bottom:1px solid #e2e8f0;padding:8px 6px;vertical-align:top}
-  th{background:#f8fafc;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#475569}
-  .grid{display:flex;gap:32px;margin-top:18px}
-  .box{flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:12px}
-  .box h3{margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#475569}
-  .totals{margin-left:auto;width:320px;margin-top:12px}
-  .totals td{border:none;padding:4px 6px}
-  .totals .grand td{border-top:2px solid #0f172a;font-weight:700;font-size:15px}
-  .badge{display:inline-block;border:1px solid #0f172a;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700}
-  @media print{body{margin:12mm}.noprint{display:none}}
+  .bottom{display:flex;gap:12px;margin-top:14px;align-items:flex-start;justify-content:space-between}
+  .pay{flex:0 0 88mm;border:1px solid #d6e4f2;border-radius:9px;background:#f5f9fd;padding:9px 12px}
+  .pay h3{margin:0 0 5px;font-size:8.5px;letter-spacing:.14em;text-transform:uppercase;color:#1c5d8a}
+  .pay .row{display:flex;justify-content:space-between;gap:10px;font-size:9.8px;padding:1.5px 0}
+  .pay .k{color:#64748b;white-space:nowrap}
+  .pay .v{font-weight:700;text-align:right}
+  .pay .acct{font-family:"Courier New",monospace;font-size:10.5px}
+  .warn{color:#b45309;margin-top:4px}
+  .totals{width:66mm}
+  .totals .row{display:flex;justify-content:space-between;padding:4px 0;font-size:11px}
+  .totals .grand{border-top:2px solid #0f2f4f;margin-top:3px;padding-top:7px;font-size:13px;font-weight:800;color:#0f2f4f}
+  .note{margin-top:16px;border-left:3px solid #2fa3a3;background:#f2fbfb;padding:9px 11px;border-radius:0 8px 8px 0;font-size:10.5px}
+  .note b{color:#0f766e}
+  .sechead{margin-top:16px;font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#1c5d8a;font-weight:700}
+  .refs{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;font-size:10.5px}
+  .sig{position:absolute;left:0;right:0;bottom:14mm;display:flex;gap:40px}
+  .sig div{width:55mm;border-top:1px solid #cbd5e1;padding-top:6px;font-size:10px;color:#64748b}
+  .foot{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:space-between;
+    font-size:9px;color:#94a3b8;border-top:1px solid #e2e8f0;padding-top:6px}
+  .noprint{margin-top:14px;padding:7px 14px;font-size:12px}
+  @media print{.noprint{display:none}body{margin:0}}
 </style></head>
 <body>
-  <div style="display:flex;justify-content:space-between;align-items:flex-start">
-    <div>
-      <h1>${escapeHtml(profile?.legal_name || inv.company_name || 'Perusahaan')}</h1>
-      <div class="muted">${escapeHtml(issuerAddress || 'Alamat perusahaan belum diisi')}</div>
-      <div class="muted">NPWP: ${escapeHtml(profile?.npwp || '—')}</div>
-      <div class="muted">${escapeHtml([profile?.phone, profile?.email].filter(Boolean).join(' · ') || '')}</div>
+  <section class="page">
+    <div class="strip"></div>
+    <div class="top">
+      <div>
+        <div class="brand">${escapeHtml(distributor)}</div>
+        <div class="muted tiny">${escapeHtml(issuerAddress || 'Alamat perusahaan belum diisi')}</div>
+        <div class="muted tiny">NPWP: ${escapeHtml(profile?.npwp || '—')}</div>
+        <div class="muted tiny">${escapeHtml([profile?.phone, profile?.email].filter(Boolean).join(' · ') || '')}</div>
+      </div>
+      <div class="right">
+        <div class="doclabel">INVOICE</div>
+        <div class="docno">${escapeHtml(inv.inv_no)}</div>
+        <div class="badge">${escapeHtml(String(inv.status || 'unpaid').toUpperCase())}</div>
+      </div>
     </div>
-    <div style="text-align:right">
-      <div style="font-size:16px;font-weight:700">FAKTUR PENJUALAN</div>
-      <div class="muted">Invoice</div>
-      <div style="margin-top:6px" class="badge">${escapeHtml(String(inv.status || 'unpaid').toUpperCase())}</div>
-      <div style="margin-top:6px">No. <strong>${escapeHtml(inv.inv_no)}</strong></div>
-      <div class="muted">Tanggal: ${escapeHtml(inv.issue_date || '—')}</div>
-      <div class="muted">Jatuh tempo: ${escapeHtml(inv.due_date || '—')} (${escapeHtml(inv.term || 'NET 30')})</div>
-    </div>
-  </div>
 
-  <div class="grid">
-    <div class="box">
-      <h3>Ditagihkan kepada</h3>
-      <strong>${escapeHtml(inv.client || '—')}</strong>
-      <div class="muted">${escapeHtml(inv.client_address || 'Alamat penagihan belum diisi')}</div>
-      <div class="muted">NPWP: ${escapeHtml(inv.client_npwp || '—')}</div>
-      <div class="muted">${escapeHtml(inv.client_email || '')}</div>
+    <div class="cards">
+      <div class="card">
+        <h3>Ditagihkan kepada</h3>
+        <div class="big">${escapeHtml(inv.client || '—')}</div>
+        <div class="muted">${escapeHtml(inv.client_address || 'Alamat penagihan belum diisi')}</div>
+        <div class="muted">NPWP: ${escapeHtml(inv.client_npwp || '—')}</div>
+        <div class="muted">${escapeHtml(inv.client_email || '')}</div>
+      </div>
+      <div class="card">
+        <h3>Referensi</h3>
+        <div class="muted">Sales Order</div><div class="big">${escapeHtml(inv.so_number || '—')}</div>
+        <div class="muted" style="margin-top:5px">Surat Jalan</div><div class="big">${escapeHtml(inv.sj_number || '—')}</div>
+      </div>
+      <div class="card">
+        <h3>Tanggal</h3>
+        <div class="muted">Terbit</div><div class="big">${escapeHtml(inv.issue_date || '—')}</div>
+        <div class="muted" style="margin-top:5px">Jatuh tempo</div><div class="big">${escapeHtml(inv.due_date || '—')}</div>
+        <div class="muted" style="margin-top:5px">Termin: ${escapeHtml(inv.term || 'NET 30')}</div>
+      </div>
     </div>
-    <div class="box">
-      <h3>Referensi</h3>
-      <div>SO: ${escapeHtml(inv.so_number || '—')}</div>
-      <div>Surat Jalan: ${escapeHtml(inv.sj_number || '—')}</div>
-      <div class="muted">Termin: ${escapeHtml(inv.term || 'NET 30')} (${numOr0(inv.term_days) || 0} hari)</div>
+
+    <table>
+      <thead><tr><th style="width:7%">#</th><th style="width:47%">Deskripsi</th>
+        <th style="width:9%" class="num">Qty</th><th style="width:18%" class="num">Harga satuan</th>
+        <th style="width:19%" class="num">Jumlah</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5" class="muted">Tidak ada baris item</td></tr>'}</tbody>
+    </table>
+
+    <div class="bottom">
+      <div class="pay">
+        <h3>Pembayaran</h3>
+        <div class="row"><span class="k">Nama Distributor</span><span class="v">${escapeHtml(distributor)}</span></div>
+        <div class="row"><span class="k">Bank</span><span class="v">${escapeHtml(bank.bank)}</span></div>
+        <div class="row"><span class="k">A/C No.</span><span class="v acct">${escapeHtml(bank.account)}</span></div>
+        ${dummy}
+      </div>
+      <div class="totals">
+        <div class="row"><span>Subtotal</span><span>${fmtIDR(dpp)}</span></div>
+        <div class="row"><span>PPN ${rate}%</span><span>${fmtIDR(tax)}</span></div>
+        <div class="row grand"><span>Total</span><span>${fmtIDR(total)}</span></div>
+      </div>
     </div>
-    <div class="box">
-      <h3>Pembayaran</h3>
-      <div>${bank}</div>
+
+    <div class="note"><b>Catatan.</b> ${escapeHtml(profile?.invoice_note || 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer.')}</div>
+
+    <div class="sig">
+      <div>Dibuat oleh — ${escapeHtml(distributor)}</div>
+      <div>Diterima oleh — ${escapeHtml(inv.client || 'Klien')}</div>
     </div>
-  </div>
-
-  <table>
-    <thead><tr><th>#</th><th>Deskripsi</th><th class="num">Qty</th><th class="num">Harga</th><th class="num">Jumlah</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="5" class="muted">Tidak ada baris item</td></tr>'}</tbody>
-  </table>
-
-  <table class="totals">
-    <tr><td>DPP</td><td class="num">${fmtIDR(inv.dpp ?? inv.amount)}</td></tr>
-    <tr><td>${numOr0(inv.tax_rate) > 0 ? `PPN ${numOr0(inv.tax_rate)}%` : 'PPN'}</td><td class="num">${numOr0(inv.tax_rate) > 0 ? fmtIDR(inv.tax_amount) : escapeHtml(inv.tax_note || 'PPN tidak dipungut')}</td></tr>
-    <tr class="grand"><td>Total</td><td class="num">${fmtIDR(inv.total ?? inv.amount)}</td></tr>
-  </table>
-
-  <div class="muted" style="margin-top:18px">${escapeHtml(profile?.invoice_note || '')}</div>
-  <div class="muted" style="margin-top:10px">Dicetak dari MOAI ERP · ${new Date().toISOString().replace('T', ' ').substring(0, 16)} UTC</div>
-  <button class="noprint" onclick="window.print()" style="margin-top:16px;padding:8px 14px">Cetak / Simpan PDF</button>
+    <div class="foot">
+      <span>${escapeHtml(distributor)} · MOAI ERP</span>
+      <span>Dicetak ${new Date().toISOString().substring(0, 10)}</span>
+    </div>
+  </section>
+${renderInvoiceSpecPages(inv)}
+  <button class="noprint" onclick="window.print()">Cetak / Simpan PDF</button>
 </body></html>`;
 }
 
@@ -4174,7 +4356,7 @@ app.delete('/api/v2/finance/ap-bills/:id', hardDeleteFactory(v2ApBills, ['id', '
 app.get('/api/v2/finance/audit-trail', (req, res) => res.json(scopeCompany(v2AuditTrail, req).slice(0, 200)));
 
 registerCollectionCrud({ route: '/api/v2/finance/ap-bills', arr: v2ApBills, idKeys: ['id'] });
-registerCollectionCrud({ route: '/api/v2/finance/ar-invoices', arr: v2ArInvoices, idKeys: ['id'] });
+registerCollectionCrud({ route: '/api/v2/finance/ar-invoices', arr: v2ArInvoices, idKeys: ['id'], afterUpdate: (row) => applyInvoiceTax(row) });
 registerCollectionCrud({ route: '/api/v2/finance/payments', arr: v2Payments, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2WarrantyTickets, idKeys: ['id'] });
 
