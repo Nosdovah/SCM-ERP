@@ -3553,6 +3553,19 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({
 const INVOICE_PPN_RATE = 12;
 const INVOICE_BANK = { name: 'BCA', account: '8820 1234 5678' };
 
+// Payment note printed on every invoice. The wording review asked for the
+// "kirim bukti transfer ke bagian keuangan" clause; profiles that still carry
+// only the older sentence are treated as unset so tenants get the new copy
+// without editing settings.
+const LEGACY_INVOICE_NOTE = 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer.';
+const DEFAULT_INVOICE_NOTE = 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer dan kirim bukti transfer ke bagian keuangan.';
+
+function invoiceNote(profile) {
+  const text = String(profile?.invoice_note || '').trim();
+  if (!text || text === LEGACY_INVOICE_NOTE) return DEFAULT_INVOICE_NOTE;
+  return text;
+}
+
 // PPN is fixed at 12% for every sales invoice. A tenant that explicitly turns
 // PPN on with its own rate keeps that rate; anything else (including the legacy
 // seeded ppn_rate=11 with ppn_enabled=false) falls back to the fixed 12%.
@@ -3943,7 +3956,7 @@ function renderInvoiceHtml(inv, profile) {
       </div>
     </div>
 
-    <div class="note"><b>Catatan.</b> ${escapeHtml(profile?.invoice_note || 'Pembayaran paling lambat pada tanggal jatuh tempo. Cantumkan nomor invoice pada berita transfer.')}</div>
+    <div class="note"><b>Catatan.</b> ${escapeHtml(invoiceNote(profile))}</div>
 
     <div class="sig">
       <div>Dibuat oleh — ${escapeHtml(distributor)}</div>
