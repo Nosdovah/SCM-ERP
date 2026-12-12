@@ -2386,7 +2386,11 @@ app.post('/api/v2/inventory/stock-setup', (req, res) => {
   });
 });
 
-app.get('/api/v2/inventory/aging', (req, res) => {
+// Stock aging + idle capital (>90 days without inbound). Shared by
+// /inventory/aging and the managerial dashboard: the dashboard used to return a
+// hardcoded idle_capital: 0, so the two screens could disagree (QA Manual run 2
+// N2 asked for the card to be labelled "posisi saat ini" — it is now real).
+function agingSnapshot(req) {
   const now = Date.now();
   const ageDays = (v) => {
     const t = new Date(String(v || '').replace(' ', 'T'));
@@ -2432,6 +2436,11 @@ app.get('/api/v2/inventory/aging', (req, res) => {
     else classes.slow.push(key);
   }
 
+  return { buckets, idleCapital, classes };
+}
+
+app.get('/api/v2/inventory/aging', (req, res) => {
+  const { buckets, idleCapital, classes } = agingSnapshot(req);
   res.json({ buckets, idle_capital: idleCapital, movement_classes: classes });
 });
 
@@ -4401,11 +4410,38 @@ registerCollectionCrud({ route: '/api/v2/finance/warranty-tickets', arr: v2Warra
 // Period filter for the managerial reports (QA Modul 6 F4): the old payload said
 // "Periode Berjalan" while summing the whole history. `?from=YYYY-MM-DD&to=...`
 // narrows the same basis; without it the response is labelled as all history.
+const RANGE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// `2026-02-31` matches the regex but is not a real day; Date rolls it over, so
+// compare the parsed parts back against the string.
+function isRealDay(value) {
+  if (!RANGE_DATE_RE.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
 function reportingRange(req) {
-  const from = String(req?.query?.from || '').slice(0, 10) || null;
-  const to = String(req?.query?.to || '').slice(0, 10) || null;
-  if (!from && !to) return null;
-  return { from, to };
+  const rawFrom = req?.query?.from ? String(req.query.from).trim() : '';
+  const rawTo = req?.query?.to ? String(req.query.to).trim() : '';
+  // A reversed or malformed range used to answer 200 with zeros, which reads as
+  // "no sales" to an integrator (QA Managerial retest N1).
+  if (rawFrom && !isRealDay(rawFrom)) return { invalid: 'format', from: rawFrom, to: rawTo };
+  if (rawTo && !isRealDay(rawTo)) return { invalid: 'format', from: rawFrom, to: rawTo };
+  if (rawFrom && rawTo && rawFrom > rawTo) return { invalid: 'order', from: rawFrom, to: rawTo };
+  if (!rawFrom && !rawTo) return null;
+  return { from: rawFrom || null, to: rawTo || null };
+}
+
+// Returns the range, or null after answering 400. Callers must stop when
+// `res.headersSent` is true; `{invalid:true}` never reaches them.
+function rejectBadRange(req, res) {
+  const range = reportingRange(req);
+  if (!range || !range.invalid) return range;
+  const detail = range.invalid === 'order'
+    ? `from (${range.from}) must be on or before to (${range.to})`
+    : 'from/to must be a real calendar date in YYYY-MM-DD';
+  res.status(400).json({ error: 'INVALID_RANGE', message: detail, code: 'INVALID_RANGE', from: range.from || null, to: range.to || null });
+  return null;
 }
 
 function inReportingRange(value, range) {
@@ -4442,6 +4478,7 @@ function pnlSnapshot(req, range = null) {
   const deliveredSjs = new Set(notes
     .filter((d) => String(d.status || '').toUpperCase() === 'DELIVERED')
     .map((d) => d.sj_number));
+  const deliveredCount = deliveredSjs.size;
   const giRows = liveCompany(v2Movements, req)
     .filter((m) => String(m.movement_type).toUpperCase() === 'GI')
     .filter((m) => inReportingRange(m.created_at || m.date, range));
@@ -4461,7 +4498,7 @@ function pnlSnapshot(req, range = null) {
     .filter((w) => String(w.status || '').toUpperCase() !== 'REJECTED')
     .filter((w) => inReportingRange(w.opened_at || w.created_at, range))
     .reduce((sum, w) => sum + numOr0(w.cost_estimate ?? w.repair_cost), 0);
-  return { revenue, cogs, grossProfit, marginPct, unbilled, shippedOnly, revenueBasis, warranty };
+  return { revenue, cogs, grossProfit, marginPct, unbilled, shippedOnly, revenueBasis, warranty, deliveredCount };
 }
 
 app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
@@ -4469,14 +4506,26 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
   const po = liveCompany(v2PurchaseOrders, req);
   const sales = liveCompany(v2SalesOrders, req);
   const totalValuation = calculateTotalValuation(products);
-  const range = reportingRange(req);
+  const range = rejectBadRange(req, res);
+  if (!range && res.headersSent) return undefined;
   const pnl = pnlSnapshot(req, range);
   const { revenue: totalSales, marginPct: grossMarginPct, unbilled } = pnl;
+  // The revenue card used to print "Basis: SJ DELIVERED · 11 SO aktif" in one
+  // line, mixing the revenue basis with every non-void SO (including the ones
+  // never shipped) — QA Manual run 2 N3. Report the split instead so the number
+  // can be reconciled with the revenue figure.
+  const deliveredNotes = liveCompany(v2DeliveryNotes, req)
+    .filter((d) => String(d.status || '').toUpperCase() === 'DELIVERED');
+  const deliveredSoRows = new Set(deliveredNotes.map((d) => d.so_number).filter(Boolean));
+  const soDelivered = sales.filter((s) => String(s.status || '').toUpperCase() === 'DELIVERED' || deliveredSoRows.has(s.so_number)).length;
+  const idle = agingSnapshot(req);
   res.json({
     currency: 'IDR',
     total_warehouse_valuation: totalValuation,
     total_sales_revenue: totalSales,
-    idle_capital: 0,
+    // Position metrics: current stock, not the selected period.
+    idle_capital: idle.idleCapital,
+    position_metrics: ['total_warehouse_valuation', 'idle_capital'],
     gross_margin_pct: grossMarginPct,
     revenue_basis: pnl.revenueBasis,
     unbilled_revenue: unbilled,
@@ -4484,6 +4533,9 @@ app.get('/api/v2/managerial/executive-dashboard', (req, res) => {
     period: { from: range?.from || null, to: range?.to || null, label: range ? `${range.from || 'awal'} s/d ${range.to || 'kini'}` : 'Seluruh riwayat' },
     total_skus: products.length,
     active_sales_orders: sales.length,
+    delivered_sales_orders: soDelivered,
+    open_sales_orders: Math.max(0, sales.length - soDelivered),
+    delivered_notes_in_period: pnl.deliveredCount,
     active_purchase_orders: po.length
   });
 });
@@ -4492,7 +4544,8 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
   // Productivity must come from the tasks that already exist (QA 3.3). The
   // worker_activities collection is empty in a real tenant, so reading it
   // reported "no workers" while pick/pack tasks were sitting in the database.
-  const range = reportingRange(req);
+  const range = rejectBadRange(req, res);
+  if (!range && res.headersSent) return undefined;
   const perWorker = new Map();
   const perDay = new Map();
   const dayOf = (v) => String(v || '').substring(0, 10) || null;
@@ -4590,7 +4643,8 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
 app.get('/api/v2/managerial/pnl', (req, res) => {
   // HPP diturunkan dari ledger: total barang keluar (GI) dikali biaya aktual,
   // bukan persentase tetap 80% (P4). Basis yang sama dipakai executive-dashboard.
-  const range = reportingRange(req);
+  const range = rejectBadRange(req, res);
+  if (!range && res.headersSent) return undefined;
   const { revenue, cogs, grossProfit, marginPct, unbilled, revenueBasis, warranty } = pnlSnapshot(req, range);
   const netOperating = grossProfit - warranty;
   res.json({

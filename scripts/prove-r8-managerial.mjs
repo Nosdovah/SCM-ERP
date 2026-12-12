@@ -113,6 +113,50 @@ const run = async () => {
     lock(thisMonth.gross_revenue) === 4000000 && /s\/d/.test(String(thisMonth.period || '')),
     `revenue=${thisMonth.gross_revenue} period=${thisMonth.period}`);
 
+  // 4b) Range validation (QA Managerial retest N1): a reversed or impossible
+  // range must be rejected instead of answering 200 with zeros.
+  const reversed = `?from=${day(1)}&to=${day(-30)}`;
+  for (const path of ['pnl', 'executive-dashboard', 'worker-performance']) {
+    const bad = await call('GET', `/v2/managerial/${path}${reversed}`);
+    check(`Reversed range on /managerial/${path} answers 400 INVALID_RANGE`,
+      bad.status === 400 && bad.json?.code === 'INVALID_RANGE' && bad.json?.error === 'INVALID_RANGE',
+      `HTTP ${bad.status} code=${bad.json?.code} head=${String(bad.text).slice(0, 40)}`);
+  }
+  const impossible = await call('GET', '/v2/managerial/pnl?from=2026-02-31&to=2026-03-05');
+  check('Impossible calendar date (2026-02-31) answers 400 INVALID_RANGE',
+    impossible.status === 400 && impossible.json?.code === 'INVALID_RANGE',
+    `HTTP ${impossible.status} code=${impossible.json?.code}`);
+  const goodRange = await call('GET', `/v2/managerial/pnl?from=${day(-30)}&to=${day(0)}`);
+  check('A valid range still answers 200 (validation is not a blanket 400)',
+    goodRange.status === 200 && String(goodRange.json?.period || '').includes('s/d'),
+    `HTTP ${goodRange.status} period=${goodRange.json?.period}`);
+
+  // 4c) Position vs period cards (QA N2) and the SO split (QA N3).
+  const aging = (await call('GET', '/v2/inventory/aging')).json || {};
+  check('Dashboard idle capital equals /inventory/aging (no hardcoded 0)',
+    lock(dash.idle_capital) === lock(aging.idle_capital),
+    `dashboard=${dash.idle_capital} aging=${aging.idle_capital}`);
+  check('Dashboard declares valuation + idle capital as position metrics',
+    Array.isArray(dash.position_metrics)
+      && dash.position_metrics.includes('total_warehouse_valuation')
+      && dash.position_metrics.includes('idle_capital'),
+    `position_metrics=${JSON.stringify(dash.position_metrics)}`);
+  check('SO split adds up (aktif = terkirim + belum terkirim)',
+    lock(dash.active_sales_orders) === lock(dash.delivered_sales_orders) + lock(dash.open_sales_orders)
+      && lock(dash.delivered_sales_orders) >= 1,
+    `aktif=${dash.active_sales_orders} terkirim=${dash.delivered_sales_orders} belum=${dash.open_sales_orders}`);
+  const openSo = await call('POST', '/v2/outbound/sales-orders', {
+    client_name: 'MGR BELUM KIRIM', items: [{ sku: fgSku, qty: 1, unit_price: 2000000 }]
+  });
+  const dashOpen = (await call('GET', '/v2/managerial/executive-dashboard')).json || {};
+  check('Unshipped SO stays in the "belum terkirim" bucket, not in revenue',
+    lock(dashOpen.open_sales_orders) >= 1
+      && lock(dashOpen.active_sales_orders) === lock(dash.active_sales_orders) + 1
+      && lock(dashOpen.total_sales_revenue) === 4000000,
+    `belum=${dashOpen.open_sales_orders} aktif=${dashOpen.active_sales_orders} revenue=${dashOpen.total_sales_revenue}`);
+  const openSoId = openSo.json?.so?.id || openSo.json?.id;
+  if (openSoId) await call('DELETE', `/v2/outbound/sales-orders/${openSoId}`);
+
   // 5) Worker performance: both tables must be populated from the same source.
   const wp = (await call('GET', '/v2/managerial/worker-performance')).json || {};
   const workers = wp.workers || [];
