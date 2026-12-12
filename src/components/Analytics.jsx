@@ -696,15 +696,16 @@ export default function Analytics({ session, language }) {
         {
           testId: 'kpi-otd',
           title: 'Order-to-Delivery',
-          value: m.orderToDelivery == null && m.orderToDeliveryHours == null
-            ? '—'
-            : formatLeadTime(m.orderToDeliveryHours, m.orderToDelivery),
+          // Date-only history cannot support a lead time: showing "0 hari · Optimal"
+          // claimed a measured result that the data does not contain (QA Analytics
+          // retest F2). The card reports n/a and explains the gap instead.
+          value: m.orderToDeliveryHours == null ? '—' : formatLeadTime(m.orderToDeliveryHours, m.orderToDelivery),
           sub: m.dnCount === 0
             ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur`
             : (m.otdDateBasis
-              ? `Median tanggal SO dibuat → SJ DELIVERED · ${m.otdPairs} pasangan (basis tanggal: created_at historis tidak tersedia)${m.otdSkipped ? ` · ${m.otdSkipped} dilewati` : ''}`
+              ? `Data historis tanpa jam: ${m.otdPairs} pasangan hanya punya tanggal (median ${fmtNum(m.orderToDelivery)} hari) — lead time tidak ditampilkan${m.otdSkipped ? ` · ${m.otdSkipped} dilewati` : ''}`
               : `Median SO dibuat → SJ DELIVERED · ${m.otdPairs} pasangan dari ${m.dnCount} SJ (${m.soCount} SO)${m.otdDateOnly ? ` · ${m.otdDateOnly} pasangan hanya punya tanggal` : ''}${m.otdSkipped ? ` · ${m.otdSkipped} dilewati karena tanggal tidak konsisten` : ''}${m.orderToDeliveryHours != null && m.orderToDeliveryHours < 24 ? ' · diukur dalam menit/jam' : ''}`),
-          level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
+          level: m.orderToDeliveryHours == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
         },
         { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? `${m.deliveredSOs} dari ${m.soCount} SO punya SJ DELIVERED (bukan status SO)` : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
         {
@@ -743,6 +744,10 @@ export default function Analytics({ session, language }) {
   // Count is derived from the rendered structure — never a hardcoded constant
   // (QA KPI K-02 reported 31 cards while the header claimed 21).
   const kpiCount = sections.reduce((a, s) => a + s.cards.length, 0);
+  // The aging block is a chart, not a card: the badge said "28 KPI" while 29
+  // blocks rendered (QA Analytics retest, INFO).
+  const chartCount = sections.filter((s) => s.extra).length;
+  const kpiLabel = chartCount ? `${kpiCount} KPI + ${chartCount} grafik` : `${kpiCount} KPI`;
 
   return (
     <div className="animate-fade-in" style={{ padding: '1.75rem', maxWidth: '1500px', margin: '0 auto' }}>
@@ -750,7 +755,7 @@ export default function Analytics({ session, language }) {
         <div>
           <h2 style={{ fontSize: '1.4rem', fontWeight: '700', color: 'var(--primary-color)' }}>Real-Time KPI Dashboard (v2.0)</h2>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            {kpiCount} KPI SCM-ERP &mdash; dihitung dari endpoint v2, jumlah kartu dihitung otomatis
+            {kpiLabel} SCM-ERP &mdash; dihitung dari endpoint v2, jumlah kartu dihitung otomatis
           </p>
         </div>
         <div style={{ backgroundColor: '#e0e7ff', color: '#4338ca', padding: '0.45rem 0.9rem', borderRadius: '2rem', fontSize: '0.8rem', fontWeight: '600' }}>
@@ -785,7 +790,7 @@ export default function Analytics({ session, language }) {
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', backgroundColor: '#eff6ff', color: '#1d4ed8', padding: '0.45rem 0.85rem', borderRadius: '0.6rem', fontSize: '0.8rem', fontWeight: '600' }}>
           <Activity size={16} />
-          {kpiCount} KPI &bull; update {new Date(lastUpdated).toLocaleTimeString('id-ID')}
+          {kpiLabel} &bull; update {new Date(lastUpdated).toLocaleTimeString('id-ID')}
         </div>
         <button type="button" onClick={() => fetchAnalyticsData()} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', backgroundColor: 'var(--primary-color)', color: '#fff', border: 'none', borderRadius: '0.6rem', padding: '0.45rem 0.85rem', fontSize: '0.8rem', fontWeight: '600', cursor: 'pointer' }}>
           <RefreshCw size={15} /> Refresh
