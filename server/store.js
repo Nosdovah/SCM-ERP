@@ -130,12 +130,30 @@ export async function ensureReady() {
         const { rows } = await pool.query(
           `SELECT collection, data, updated_at FROM ${COLLECTION_TABLE}`
         );
+        const keptLocal = [];
         for (const row of rows || []) {
           if (!row || !row.collection) continue;
+          // A request can mutate a collection and still be awaiting its flush.
+          // Hydrating over that copy silently dropped the new document (QA run 7:
+          // a BOM vanished while an assembly order still referenced it), so keep
+          // the newer local copy and let the next persist write it.
+          const local = cache.get(row.collection);
+          const localJson = local === undefined ? null : JSON.stringify(local);
+          const snapshot = persistedSnapshot.get(row.collection);
+          const pendingLocal = localJson != null && snapshot !== undefined && localJson !== snapshot;
+          if (pendingLocal) {
+            keptLocal.push(row.collection);
+            initialized.add(row.collection);
+            seen.add(row.collection);
+            continue;
+          }
           applyValue(row.collection, row.data);
           persistedSnapshot.set(row.collection, JSON.stringify(row.data));
           initialized.add(row.collection);
           seen.add(row.collection);
+        }
+        if (keptLocal.length) {
+          console.warn(`[v2-store] kept un-persisted local changes for: ${keptLocal.join(', ')}`);
         }
       } catch (err) {
         handleError(err, 'pg hydrate');
@@ -200,7 +218,18 @@ async function seedMissing(seen) {
   return seeded;
 }
 
+// One flush at a time: two requests finishing together used to interleave their
+// INSERTs for the same collections, and the slower writer could put a stale copy
+// back after the newer one landed (QA run 7, last-write-wins).
+let persistChain = Promise.resolve();
+
 export async function persistAll() {
+  const run = persistChain.then(() => persistNow(), () => persistNow());
+  persistChain = run.catch(() => {});
+  return run;
+}
+
+async function persistNow() {
   const pool = getPool();
 
   const changed = [];

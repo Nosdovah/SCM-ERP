@@ -1206,14 +1206,17 @@ const v2VendorPrices = collection('vendor_prices');
 const v2WarrantyTickets = collection('warranty_tickets');
 
 // Resolve the BOM recipe that produces `targetSku` (falls back to the first recipe).
-function findBOM(targetSku) {
+function findBOM(targetSku, req) {
   const sku = String(targetSku || '').trim();
-  if (!v2BOMs.length) return null;
+  // Recipes are per tenant: an unscoped lookup let one company build with another
+  // company's BOM (or with v2BOMs[0], whichever tenant happened to be first).
+  const rows = req ? scopeCompany(v2BOMs, req) : v2BOMs;
+  if (!rows.length) return null;
   if (sku) {
-    const exact = v2BOMs.find(b => (b.target_sku || b.output_sku) === sku);
+    const exact = rows.find(b => (b.target_sku || b.output_sku) === sku);
     if (exact) return exact;
   }
-  return v2BOMs[0];
+  return rows[0];
 }
 const v2AssemblyOrders = collection('assembly_orders');
 const v2PurchaseOrders = collection('purchase_orders');
@@ -1768,7 +1771,7 @@ function registerMasterEntityCrud(cfg) {
 
   // ---- UPDATE ------------------------------------------------------------
   app.put(`${route}/:id`, (req, res) => {
-    const cur = findOne(req.params.id);
+    const cur = arr.find(x => visibleTo(x, req) && String(x.id) === String(req.params.id));
     if (!cur) return res.status(404).json({ error: `${label} not found` });
 
     const next = pick(req.body || {}, cur);
@@ -1798,7 +1801,8 @@ function registerMasterEntityCrud(cfg) {
 
   // ---- DELETE (archive by default, ?hard=true to remove) -----------------
   app.delete(`${route}/:id`, (req, res) => {
-    const idx = arr.findIndex(x => String(x.id) === String(req.params.id));
+    // Scoped: a guessed id must not let one tenant archive another tenant's row.
+    const idx = arr.findIndex(x => visibleTo(x, req) && String(x.id) === String(req.params.id));
     if (idx === -1) return res.status(404).json({ error: `${label} not found` });
     const cur = arr[idx];
     const referenced = countEntityRefs(refCollections, cur.name, cur.code);
@@ -1851,7 +1855,7 @@ function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, 
 
   app.put(`${route}/:id`, (req, res) => {
     if (!editable) return res.status(405).json({ error: 'This collection is not editable' });
-    const cur = findOne(req.params.id);
+    const cur = arr.find(x => visibleTo(x, req) && idKeys.some(k => String(x[k]) === String(req.params.id)));
     if (!cur) return res.status(404).json({ error: 'Not found' });
     const body = { ...(req.body || {}) };
     idKeys.forEach((k) => delete body[k]);
@@ -1871,7 +1875,7 @@ function registerCollectionCrud({ route, arr, idKeys = ['id'], editable = true, 
   });
 
   app.delete(`${route}/:id`, (req, res) => {
-    const idx = arr.findIndex(x => idKeys.some(k => String(x[k]) === String(req.params.id)));
+    const idx = arr.findIndex(x => visibleTo(x, req) && idKeys.some(k => String(x[k]) === String(req.params.id)));
     if (idx === -1) return res.status(404).json({ error: 'Not found' });
     const hard = String(req.query.hard || '').toLowerCase() === 'true';
     if (hard) {
@@ -2896,10 +2900,14 @@ app.post('/api/v2/assembly/boms', (req, res) => {
   const incoming = { ...req.body };
   const sku = String(incoming.target_sku || incoming.output_sku || '').trim();
   if (!sku) return res.status(400).json({ error: 'BOM recipe requires target_sku' });
-  const existing = v2BOMs.findIndex(b => (b.target_sku || b.output_sku) === sku);
+  // Replacing by target_sku must stay inside the tenant: matching every company
+  // meant a second tenant's BOM silently deleted the first tenant's recipe while
+  // its assembly orders still pointed at it (QA run 7 #4).
+  const existing = v2BOMs.findIndex(b => visibleTo(b, req) && (b.target_sku || b.output_sku) === sku);
   const recipe = {
     ...incoming,
-    id: incoming.id || `bom-${Date.now()}`,
+    company_name: req.companyName || incoming.company_name,
+    id: incoming.id || (existing >= 0 ? v2BOMs[existing].id : `bom-${Date.now()}`),
     version: incoming.version || 'v1.0',
     components: Array.isArray(incoming.components) ? incoming.components : []
   };
@@ -3231,6 +3239,9 @@ app.post('/api/v2/outbound/sales-orders', (req, res) => {
     currency: b.currency || 'IDR',
     ...b,
     company_name: b.company_name || req.companyName,
+    // Documents need a creation stamp: aging and order-to-delivery read it, and a
+    // missing created_at made same-day deliveries read as "0 hari" (QA run 7 #6).
+    created_at: b.created_at || new Date().toISOString(),
     items,
     items_count: items.length,
     total,
@@ -3454,6 +3465,7 @@ app.post('/api/v2/outbound/delivery-notes', (req, res) => {
     items: lines.map(({ sku, product_name, qty, unit_price, unit_cost }) => ({ sku, product_name, qty, unit_price, unit_cost })),
     total,
     status: 'DRAFT',
+    created_at: new Date().toISOString(),
     shipped_at: null,
     delivered_at: null,
     note: b.note || ''
@@ -4235,7 +4247,7 @@ app.get('/api/v2/finance/exchange-rates', (_req, res) => {
 // removed product kept inflating "quote savings" with SKUs nobody can buy
 // (QA F4), and operational thresholds survived their product (QA F5 leftovers).
 app.delete('/api/v2/master/products/:id', (req, res) => {
-  const idx = v2Products.findIndex((p) => String(p.id) === String(req.params.id) || String(p.sku) === String(req.params.id));
+  const idx = v2Products.findIndex((p) => visibleTo(p, req) && (String(p.id) === String(req.params.id) || String(p.sku) === String(req.params.id)));
   if (idx === -1) return res.status(404).json({ error: 'Product not found' });
   const row = v2Products[idx];
   if (!visibleTo(row, req)) return res.status(404).json({ error: 'Product not found' });
@@ -4260,7 +4272,7 @@ app.delete('/api/v2/master/products/:id', (req, res) => {
 // with an audit entry. Previously SO was erased while PO/GRN/SJ were voided
 // (QA F7, inconsistent delete semantics).
 app.delete('/api/v2/outbound/sales-orders/:id', (req, res) => {
-  const idx = v2SalesOrders.findIndex((s) => String(s.id) === String(req.params.id) || String(s.so_number) === String(req.params.id));
+  const idx = v2SalesOrders.findIndex((s) => visibleTo(s, req) && (String(s.id) === String(req.params.id) || String(s.so_number) === String(req.params.id)));
   if (idx === -1) return res.status(404).json({ error: 'Sales order not found' });
   const row = v2SalesOrders[idx];
   if (!visibleTo(row, req)) return res.status(404).json({ error: 'Sales order not found' });
@@ -4338,7 +4350,7 @@ function audit(req, action, entity, meta) {
 
 function hardDeleteFactory(arr, keyFields, entity, guardPaid) {
   return (req, res) => {
-    const idx = arr.findIndex((x) => keyFields.some((k) => x[k] === req.params.id));
+    const idx = arr.findIndex((x) => visibleTo(x, req) && keyFields.some((k) => x[k] === req.params.id));
     if (idx === -1) return res.status(404).json({ error: `${entity} not found` });
     const row = arr[idx];
     if (!visibleTo(row, req)) return res.status(404).json({ error: `${entity} not found` });

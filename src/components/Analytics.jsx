@@ -33,6 +33,14 @@ const avg = (arr) => {
 
 const toMs = (d) => (d ? new Date(d).getTime() : 0);
 const daysBetween = (a, b) => (a && b ? Math.max(0, (toMs(b) - toMs(a)) / 86400000) : 0);
+// Sub-day lead times are the normal case in a warehouse, so print minutes under
+// an hour instead of rounding 3 minutes down to "0 jam" (QA run 7 #6).
+const formatLeadTime = (hours, days) => {
+  if (hours == null) return days == null ? '—' : `${fmtNum(days)} hari`;
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} menit`;
+  if (hours < 24) return `${fmtNum(hours)} jam`;
+  return `${fmtNum(days)} hari`;
+};
 const daysAgo = (d) => (d ? (Date.now() - toMs(d)) / 86400000 : 0);
 
 const DONE_STATES = ['DELIVERED', 'COMPLETED', 'SHIPPED', 'CLOSED', 'INVOICED', 'FULFILLED'];
@@ -361,23 +369,39 @@ export default function Analytics({ session, language }) {
     const soById = new Map(sos.map((s) => [s.id, s]));
     const soByNo = new Map(sos.map((s) => [s.so_number, s]));
     const leadDays = [];
+    const leadHours = [];
     // Order-to-Delivery is measured per DELIVERED note (SO dibuat → SJ delivered).
     // A DRAFT note has not been delivered, and counting it made "2 SO → 1 SJ"
     // read like every SO had shipped (QA R4).
     dns.forEach((dn) => {
       if (String(dn.status || '').toUpperCase() !== 'DELIVERED') return;
       const so = soById.get(dn.so_id) || soByNo.get(dn.so_number);
-      const start = so?.created_at || dn.so_date;
+      // Older rows only carry order_date / sj_date, so fall back to those before
+      // giving up on the measurement entirely.
+      const start = so?.created_at || so?.order_date || so?.so_date || dn.so_date || dn.created_at;
       const end = dn.delivered_at || dn.shipped_at || dn.created_at;
-      if (start && end) leadDays.push(daysBetween(start, end));
+      if (start && end) {
+        leadDays.push(daysBetween(start, end));
+        leadHours.push(Math.max(0, (toMs(end) - toMs(start)) / 3600000));
+      }
     });
     // No delivered note means no lead time: dividing zero was rendered as
     // "0 hari · Optimal" (QA F6). Null renders as n/a instead.
+    // Days alone collapse same-day shipments to "0 hari" and lose the signal
+    // (QA run 7 #6): keep the hour-level median so the card can show jam.
+    let orderToDeliveryHours = leadHours.length ? median(leadHours) : null;
     const orderToDelivery = leadDays.length
       ? median(leadDays)
       : (sos.some((s) => s.delivered_at || s.completed_at)
-        ? median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at, s.delivered_at || s.completed_at)))
+        ? median(sos.filter((s) => s.delivered_at || s.completed_at).map((s) => daysBetween(s.created_at || s.order_date, s.delivered_at || s.completed_at)))
         : null);
+    if (orderToDeliveryHours == null && leadDays.length === 0) {
+      const fallbackHours = sos
+        .filter((s) => s.delivered_at || s.completed_at)
+        .map((s) => Math.max(0, (toMs(s.delivered_at || s.completed_at) - toMs(s.created_at || s.order_date)) / 3600000))
+        .filter((h) => Number.isFinite(h));
+      if (fallbackHours.length) orderToDeliveryHours = median(fallbackHours);
+    }
 
     // Fulfilment is measured on delivery notes, never on the SO status: an SO
     // can be flipped to COMPLETED with nothing shipped, which reported 100%
@@ -424,7 +448,8 @@ export default function Analytics({ session, language }) {
       cogsTotal, grossRevenue, grossProfit, grossMarginPct, netOperatingProfit,
       unbilledRevenue: num(pnl.unbilled_revenue), revenueBasis: pnl.revenue_basis || null, marginBasisLabel,
       avgProductMargin, worstMargins, turnoverRatio, pnlHasRevenue, marginShown,
-      lowStockCount: lowStock.length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name),
+      lowStockCount: lowStock.length,
+      zeroStockCount: lowStock.filter((p) => num(p.stock) === 0).length, lowStockSkus: lowStock.slice(0, 5).map((p) => p.sku || p.name),
       reorderValue, defaultThresholdSkus, productCount: merged.length,
       serialCoverage, serialCount: serialSet.size, serialProductCount: serialProducts.length, serialStockTotal, serialShipped,
       vendorSavings, vendorSkus: vendorSkuCount, competitiveSkus,
@@ -434,7 +459,8 @@ export default function Analytics({ session, language }) {
       openPOs: openPOs.length, activeCapEx,
       assemblyCount: rollups.length, assemblyCost, assemblyMin, assemblyMax, assemblySkus: rollups.map((r) => r.sku),
       scrapPct, scrapQty, scrapComponents, scrapComponentTotal, requiredQty,
-      orderToDelivery, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
+      orderToDelivery,
+      orderToDeliveryHours, otrRate, perfectOrderRate, soCount: sos.length, dnCount: dns.length,
       productivity, workerCount: workerKeys.size, pickPackTasks, pickedTotal, packsTotal, deliveredSOs,
       dso, dpo, overdueARCount: overdueAR.length, overdueARValue, arCount: ars.length, apCount: aps.length,
       dataAccuracy, missingSerialFlag,
@@ -571,7 +597,9 @@ export default function Analytics({ session, language }) {
       icon: <AlertTriangle size={17} color="#4338ca" />,
       note: 'Pengadaan: reorder, harga vendor, kualitas barang masuk',
       cards: [
-        { title: 'Low Stock / Reorder', value: m.productCount ? `${m.lowStockCount} SKU` : '—', sub: m.lowStockSkus.length ? `Contoh: ${m.lowStockSkus.join(', ')}` : 'Tidak ada SKU di bawah ambang reorder', level: m.productCount ? (m.lowStockCount === 0 ? 'good' : m.lowStockCount <= 3 ? 'warn' : 'bad') : 'na' },
+        { title: 'Low Stock / Reorder', value: m.productCount ? `${m.lowStockCount} SKU` : '—',          sub: m.lowStockSkus.length
+            ? `Contoh: ${m.lowStockSkus.join(', ')}${m.zeroStockCount ? ` · ${m.zeroStockCount} SKU stok 0 (habis dipakai produksi)` : ''}`
+            : 'Tidak ada SKU di bawah ambang reorder', level: m.productCount ? (m.lowStockCount === 0 ? 'good' : m.lowStockCount <= 3 ? 'warn' : 'bad') : 'na' },
         {
           title: 'Nilai Reorder (est.)',
           value: formatIDR(m.reorderValue),
@@ -635,10 +663,12 @@ export default function Analytics({ session, language }) {
       cards: [
         {
           title: 'Order-to-Delivery',
-          value: m.orderToDelivery == null ? '—' : `${fmtNum(m.orderToDelivery)} hari`,
+          value: m.orderToDelivery == null && m.orderToDeliveryHours == null
+            ? '—'
+            : formatLeadTime(m.orderToDeliveryHours, m.orderToDelivery),
           sub: m.dnCount === 0
             ? `${m.soCount} SO, belum ada surat jalan — lead time belum terukur`
-            : `Median SO dibuat → SJ DELIVERED · ${m.dnCount} SJ untuk ${m.soCount} SO · ${m.deliveredSOs} SO sudah DELIVERED`,
+            : `Median SO dibuat → SJ DELIVERED · ${m.dnCount} SJ untuk ${m.soCount} SO · ${m.deliveredSOs} SO sudah DELIVERED${m.orderToDeliveryHours != null && m.orderToDeliveryHours < 24 ? ' · semua di hari yang sama, jadi diukur dalam menit/jam' : ''}`,
           level: m.orderToDelivery == null ? 'na' : (m.orderToDelivery <= 3 ? 'good' : m.orderToDelivery <= 7 ? 'warn' : 'bad'),
         },
         { title: 'Order Fulfillment Rate', value: m.soCount ? `${fmtNum(m.otrRate)}%` : '—', sub: m.soCount ? `${m.deliveredSOs} dari ${m.soCount} SO punya SJ DELIVERED (bukan status SO)` : 'Belum ada sales order', level: m.soCount ? (m.otrRate >= 96 ? 'good' : m.otrRate >= 85 ? 'warn' : 'bad') : 'na' },
