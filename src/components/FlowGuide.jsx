@@ -1,127 +1,217 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 
-// Scenario-driven process guide. The old version assumed every transaction
-// started with procurement (Belanja -> Rakit -> Jual), which confused users
-// whose customer had already ordered. Each scenario below starts from what
-// the client asked for; procurement / assembly steps are marked optional and
-// only apply when stock is short. Steps keep the module numbering from the
-// user guide (e.g. 4.1 = Sales Order) so a layperson can speak in codes.
-const SCENARIOS = [
+// Scenario-driven process guide.
+// Top level answers "which order comes first?":
+//   SO dulu   = customer order first, stock is checked/assembled/bought after
+//   PO dulu   = we buy/restock first, customer orders are served from stock
+//   Kombinasi = fast-moving stock is bought on a schedule, custom lines
+//               follow the SO (mix of both patterns)
+// Second level = what was bought (pre-built / barebone / spare part), which
+// only changes the optional assembly/procurement steps. Module numbers follow
+// USER-GUIDE.md (4.1 = Sales Order, 2.1 = Purchase Order, ...).
+const GROUPS = [
   {
-    key: 'prebuilt',
-    label: 'Pre-built',
+    key: 'so',
+    label: 'SO dulu',
+    sub: 'Pesanan klien masuk dulu',
+    color: '#7c3aed',
+    variants: [
+      {
+        key: 'prebuilt',
+        label: 'Pre-built',
+        desc: 'Klien pesan PC rakitan jadi. Cek stok pre-built dulu; kalau kurang baru rakit (3.3 → 3.1 → 3.2) atau beli komponen (2.1 → 2.3).',
+        steps: [
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '1.1', name: 'Cek Stok (rak Prebuilt)', view: 'inventory', feature: 'overview' },
+          { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
+          { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
+          { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
+          { code: '2.2', name: 'Saran Reorder', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders', optional: true },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      },
+      {
+        key: 'barebone',
+        label: 'Barebone',
+        desc: 'Klien pesan barebone. Stoknya ada di rak Barebone; kalau kurang, rakit pakai BOM barebone (3.1 → 3.2) atau beli jadi lewat PO (2.1 → 2.3).',
+        steps: [
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '1.1', name: 'Cek Stok (rak Barebone)', view: 'inventory', feature: 'overview' },
+          { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
+          { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
+          { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
+          { code: '2.1', name: 'PO (bila beli jadi)', view: 'scm', feature: 'orders', optional: true },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      },
+      {
+        key: 'spare',
+        label: 'Spare part',
+        desc: 'Klien pesan spare part saja. Tanpa perakitan; kalau stok kurang, restock lewat Saran Reorder (2.2) → PO (2.1) → Terima & QC (2.3) → Bayar AP (5.2).',
+        steps: [
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '1.1', name: 'Cek Stok (rak Spare Part)', view: 'inventory', feature: 'overview' },
+          { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders', optional: true },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
+          { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap', optional: true },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      }
+    ]
+  },
+  {
+    key: 'po',
+    label: 'PO dulu',
+    sub: 'Belanja / restock dulu, klien dilayani dari stok',
     color: '#0369a1',
-    desc: 'Klien pesan PC rakitan jadi. Stok pre-built dicek dulu; kalau kurang baru dirakit.',
-    steps: [
-      { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
-      { code: '1.1', name: 'Cek Stok (rak Prebuilt)', view: 'inventory', feature: 'overview' },
-      { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
-      { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
-      { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
-      { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
-      { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
-      { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
-      { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
-    ]
-  },
-  {
-    key: 'barebone',
-    label: 'Barebone',
-    color: '#047857',
-    desc: 'Klien pesan barebone. Stoknya ada di rak Barebone; kalau dirakit sendiri pakai BOM barebone, kalau beli jadi pakai PO (2.1) lalu Terima & QC (2.3).',
-    steps: [
-      { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
-      { code: '1.1', name: 'Cek Stok (rak Barebone)', view: 'inventory', feature: 'overview' },
-      { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
-      { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
-      { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
-      { code: '2.1', name: 'PO (bila beli jadi)', view: 'scm', feature: 'orders', optional: true },
-      { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
-      { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
-      { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
-      { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
-      { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
-    ]
-  },
-  {
-    key: 'spare',
-    label: 'Spare part',
-    color: '#b45309',
-    desc: 'Klien pesan spare part saja. Tanpa perakitan; kalau stok kurang, restock lewat Saran Reorder (2.2) → PO (2.1) → Terima & QC (2.3).',
-    steps: [
-      { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
-      { code: '1.1', name: 'Cek Stok (rak Spare Part)', view: 'inventory', feature: 'overview' },
-      { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
-      { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders', optional: true },
-      { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
-      { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap', optional: true },
-      { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
-      { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
-      { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
-      { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+    variants: [
+      {
+        key: 'stock',
+        label: 'Barang jadi (restock)',
+        desc: 'Belanja barang untuk mengisi rak sebelum ada pesanan. Setelah stok siap, pesanan klien dilayani dari stok — tanpa langkah belanja lagi.',
+        steps: [
+          { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders' },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc' },
+          { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap', optional: true },
+          { divider: 'Stok siap — pesanan klien masuk' },
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      },
+      {
+        key: 'components',
+        label: 'Komponen lalu rakit',
+        desc: 'Beli komponen dulu (PO), lalu rakit menjadi pre-built/barebone sebelum ada pesanan. Hasil rakitan masuk stok dan baru dijual lewat SO.',
+        steps: [
+          { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order (komponen)', view: 'scm', feature: 'orders' },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc' },
+          { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap', optional: true },
+          { divider: 'Rakit & isi stok' },
+          { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
+          { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms' },
+          { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders' },
+          { code: '1.2', name: 'Nomor Seri', view: 'inventory', feature: 'serials', optional: true },
+          { divider: 'Stok siap — pesanan klien masuk' },
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      }
     ]
   },
   {
     key: 'combo',
     label: 'Kombinasi',
-    color: '#7c3aed',
-    desc: 'Satu order berisi pre-built + barebone + spare part: 1 Sales Order, stok diambil dari rak berbeda, 1 Surat Jalan, 1 invoice. Restock/perakitan hanya bila stok kurang.',
-    steps: [
-      { code: '4.1', name: 'Sales Order (semua item)', view: 'outbound', feature: 'orders' },
-      { code: '1.1', name: 'Cek Stok (semua rak)', view: 'inventory', feature: 'overview' },
-      { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
-      { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
-      { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
-      { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
-      { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders', optional: true },
-      { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
-      { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
-      { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
-      { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
-      { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
-    ]
-  },
-  {
-    key: 'restock',
-    label: 'Restock gudang',
-    color: '#475569',
-    desc: 'Tidak ada pesanan klien — hanya mengisi stok. Barang reject saat QC ditangani RTV (2.4); harga vendor dibandingkan di Price Compare (2.5).',
-    steps: [
-      { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder' },
-      { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders' },
-      { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc' },
-      { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap' },
-      { code: '1.1', name: 'Cek Stok tersedia', view: 'inventory', feature: 'overview' }
+    sub: 'Sebagian stok PO, sebagian ikut pesanan klien',
+    color: '#b45309',
+    variants: [
+      {
+        key: 'mixed',
+        label: 'Campuran',
+        desc: 'Barang fast-moving di-stok lewat PO terjadwal; baris custom di satu SO dirakit atau dipesan setelah SO masuk. Satu SO tetap satu Surat Jalan dan satu invoice.',
+        steps: [
+          { code: '4.1', name: 'Sales Order (semua item)', view: 'outbound', feature: 'orders' },
+          { code: '1.1', name: 'Cek Stok (semua rak)', view: 'inventory', feature: 'overview' },
+          { divider: 'Hanya bila stok kurang' },
+          { code: '3.3', name: 'Simulator komponen', view: 'assembly', feature: 'simulator', optional: true },
+          { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
+          { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
+          { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order', view: 'scm', feature: 'orders', optional: true },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
+          { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap', optional: true },
+          { divider: 'Kirim ke klien' },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      },
+      {
+        key: 'restock-plus-order',
+        label: 'PO rutin + SO custom',
+        desc: 'PO rutin (2.2 → 2.1 → 2.3 → 5.2) mengisi rak lebih dulu; barang pesanan khusus tetap dirakit/dipesan setelah SO (4.1) masuk. Baris PO rutin tidak perlu diulang saat ada SO.',
+        steps: [
+          { code: '2.2', name: 'Saran Reorder (PR)', view: 'scm', feature: 'reorder', optional: true },
+          { code: '2.1', name: 'Purchase Order (rutin)', view: 'scm', feature: 'orders' },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc' },
+          { code: '5.2', name: 'Bayar AP', view: 'finance', feature: 'ap' },
+          { divider: 'Pesanan klien masuk' },
+          { code: '4.1', name: 'Sales Order', view: 'outbound', feature: 'orders' },
+          { code: '1.1', name: 'Cek Stok', view: 'inventory', feature: 'overview' },
+          { divider: 'Hanya bila stok kurang' },
+          { code: '3.1', name: 'Resep BOM', view: 'assembly', feature: 'boms', optional: true },
+          { code: '3.2', name: 'Assembly Order', view: 'assembly', feature: 'orders', optional: true },
+          { code: '2.1', name: 'PO (khusus)', view: 'scm', feature: 'orders', optional: true },
+          { code: '2.3', name: 'Terima & QC', view: 'scm', feature: 'grn_qc', optional: true },
+          { divider: 'Kirim ke klien' },
+          { code: '4.2', name: 'Picking', view: 'outbound', feature: 'picking' },
+          { code: '4.3', name: 'Packing', view: 'outbound', feature: 'packing' },
+          { code: '4.4', name: 'Surat Jalan', view: 'outbound', feature: 'surat_jalan' },
+          { code: '5.3', name: 'AR Invoice & Bayar', view: 'finance', feature: 'ar' }
+        ]
+      }
     ]
   }
 ];
 
-const STORAGE_KEY = 'moai_flow_scenario';
+const STORAGE_KEY = 'moai_flow_scenario_v2';
 
 function slug(view, feature) {
   const v = view === 'master_data' ? 'master-data' : view;
   return '#' + (feature ? `/${v}/${feature}` : `/${v}`);
 }
 
-function readSavedScenario() {
+function readSaved() {
   try {
-    const saved = window.localStorage.getItem(STORAGE_KEY);
-    return SCENARIOS.some((s) => s.key === saved) ? saved : 'prebuilt';
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { group: 'so', variant: 'prebuilt' };
+    const parsed = JSON.parse(raw);
+    const g = GROUPS.find((x) => x.key === parsed.group);
+    if (!g) return { group: 'so', variant: 'prebuilt' };
+    const v = g.variants.find((x) => x.key === parsed.variant) || g.variants[0];
+    return { group: g.key, variant: v.key };
   } catch {
-    return 'prebuilt';
+    return { group: 'so', variant: 'prebuilt' };
   }
 }
 
 export default function FlowGuide({ currentView, currentFeature, language }) {
   const isId = language === 'id';
-  const [scenarioKey, setScenarioKey] = useState(readSavedScenario);
+  const [sel, setSel] = useState(readSaved);
 
   useEffect(() => {
-    try { window.localStorage.setItem(STORAGE_KEY, scenarioKey); } catch { /* ignore */ }
-  }, [scenarioKey]);
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sel)); } catch { /* ignore */ }
+  }, [sel]);
 
-  const scenario = SCENARIOS.find((s) => s.key === scenarioKey) || SCENARIOS[0];
+  const group = GROUPS.find((g) => g.key === sel.group) || GROUPS[0];
+  const variant = group.variants.find((v) => v.key === sel.variant) || group.variants[0];
+
+  const pickGroup = (key) => {
+    const g = GROUPS.find((x) => x.key === key);
+    if (g) setSel({ group: key, variant: g.variants[0].key });
+  };
 
   return (
     <div style={{
@@ -131,40 +221,81 @@ export default function FlowGuide({ currentView, currentFeature, language }) {
     }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
         <span style={{ fontSize: '0.68rem', fontWeight: '800', letterSpacing: '0.03em', color: '#475569' }}>
-          {isId ? 'ALUR PROSES — pilih yang dibeli klien, langkahnya menyesuaikan' : 'BUSINESS FLOW — pick what the client bought and the steps adapt'}
+          {isId ? 'ALUR PROSES — mana yang lebih dulu?' : 'BUSINESS FLOW — which comes first?'}
         </span>
-        {SCENARIOS.map((s) => {
-          const on = s.key === scenario.key;
+        {GROUPS.map((g) => {
+          const on = g.key === group.key;
           return (
             <button
-              key={s.key}
+              key={g.key}
               type="button"
-              onClick={() => setScenarioKey(s.key)}
+              onClick={() => pickGroup(g.key)}
+              title={g.sub}
               style={{
-                padding: '0.2rem 0.55rem', borderRadius: '999px', cursor: 'pointer',
-                fontSize: '0.7rem', fontWeight: on ? '800' : '600', whiteSpace: 'nowrap',
-                backgroundColor: on ? s.color : '#fff',
+                padding: '0.22rem 0.65rem', borderRadius: '999px', cursor: 'pointer',
+                fontSize: '0.72rem', fontWeight: on ? '800' : '600', whiteSpace: 'nowrap',
+                backgroundColor: on ? g.color : '#fff',
                 color: on ? '#fff' : '#475569',
-                border: `1px solid ${on ? s.color : '#cbd5e1'}`,
+                border: `1px solid ${on ? g.color : '#cbd5e1'}`,
               }}
             >
-              {s.label}
+              {g.label}
             </button>
           );
         })}
+        <span style={{ fontSize: '0.66rem', color: '#64748b' }}>{group.sub}</span>
       </div>
 
-      <div style={{ fontSize: '0.7rem', color: '#475569', lineHeight: 1.35 }}>
-        {scenario.desc}
-      </div>
+      {group.variants.length > 1 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+          {group.variants.map((v) => {
+            const on = v.key === variant.key;
+            return (
+              <button
+                key={v.key}
+                type="button"
+                onClick={() => setSel({ group: group.key, variant: v.key })}
+                style={{
+                  padding: '0.15rem 0.5rem', borderRadius: '0.35rem', cursor: 'pointer',
+                  fontSize: '0.68rem', fontWeight: on ? '700' : '500', whiteSpace: 'nowrap',
+                  backgroundColor: on ? '#e2e8f0' : 'transparent',
+                  color: on ? '#0f172a' : '#64748b',
+                  border: `1px solid ${on ? '#94a3b8' : 'transparent'}`,
+                }}
+              >
+                {v.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div style={{ fontSize: '0.7rem', color: '#475569', lineHeight: 1.35 }}>{variant.desc}</div>
 
       <div style={{ overflowX: 'auto', paddingBottom: '0.15rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', minWidth: 'max-content' }}>
-          {scenario.steps.map((s, i) => {
+          {variant.steps.map((s, i) => {
+            if (s.divider) {
+              return (
+                <div key={`div-${i}`} style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                  <span style={{ height: 1, width: '0.6rem', backgroundColor: '#cbd5e1' }} />
+                  <span style={{
+                    fontSize: '0.62rem', fontWeight: '700', color: '#64748b',
+                    backgroundColor: '#eef2f6', border: '1px dashed #cbd5e1',
+                    borderRadius: '999px', padding: '0.2rem 0.5rem', whiteSpace: 'nowrap',
+                  }}>
+                    {s.divider}
+                  </span>
+                  <ChevronRight size={13} color="#94a3b8" style={{ flexShrink: 0 }} />
+                </div>
+              );
+            }
             const active = currentView === s.view && (currentFeature || null) === s.feature;
             return (
               <div key={`${s.code}-${s.feature}-${i}`} style={{ display: 'flex', alignItems: 'center' }}>
-                {i > 0 && <ChevronRight size={13} color="#94a3b8" style={{ flexShrink: 0 }} />}
+                {i > 0 && !variant.steps[i - 1]?.divider && (
+                  <ChevronRight size={13} color="#94a3b8" style={{ flexShrink: 0 }} />
+                )}
                 <a
                   href={slug(s.view, s.feature)}
                   title={s.optional ? (isId ? 'Opsional — hanya bila stok kurang / perlu' : 'Optional — only when stock is short') : undefined}
@@ -172,9 +303,9 @@ export default function FlowGuide({ currentView, currentFeature, language }) {
                     display: 'inline-flex', alignItems: 'center', gap: '0.3rem',
                     padding: '0.3rem 0.55rem', borderRadius: '0.4rem', whiteSpace: 'nowrap',
                     fontSize: '0.75rem', fontWeight: active ? '700' : s.optional ? '500' : '600',
-                    backgroundColor: active ? scenario.color : '#fff',
+                    backgroundColor: active ? group.color : '#fff',
                     color: active ? '#fff' : s.optional ? '#64748b' : '#334155',
-                    border: `1px ${s.optional && !active ? 'dashed' : 'solid'} ${active ? scenario.color : s.optional ? '#cbd5e1' : '#94a3b8'}`,
+                    border: `1px ${s.optional && !active ? 'dashed' : 'solid'} ${active ? group.color : s.optional ? '#cbd5e1' : '#94a3b8'}`,
                     textDecoration: 'none', cursor: 'pointer',
                   }}
                 >
@@ -201,4 +332,4 @@ export default function FlowGuide({ currentView, currentFeature, language }) {
   );
 }
 
-export { SCENARIOS };
+export { GROUPS };
