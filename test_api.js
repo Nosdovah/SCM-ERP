@@ -421,7 +421,12 @@ async function runSuite() {
 
     // --- QA simulasi Run 2 (F1..F8) ------------------------------------------
     await test('Revenue is recognised when the delivery note is DELIVERED (F1)', async () => {
-      const before = num0((await request('/v2/managerial/pnl')).gross_revenue);
+      const pnlBefore = await request('/v2/managerial/pnl');
+      const before = num0(pnlBefore.gross_revenue);
+      // Legacy instances may still be on the AR-invoice fallback basis (no DELIVERED
+      // note yet). The first delivered note switches the basis to delivery notes, so
+      // pre-existing legacy invoice revenue is intentionally no longer counted.
+      const legacyFallback = pnlBefore.revenue_basis === 'ar_invoices';
       const prod = listOf(await request('/v2/master/products')).find((p) => Number(p.unit_price) > 0);
       const so = await request('/v2/outbound/sales-orders', {
         method: 'POST',
@@ -444,8 +449,9 @@ async function runSuite() {
 
       await request(`/v2/outbound/delivery-notes/${sj.id}/deliver`, { method: 'POST' });
       const afterDeliver = await request('/v2/managerial/pnl');
-      if (num0(afterDeliver.gross_revenue) !== before + Number(so.total)) {
-        throw new Error(`revenue after delivery ${afterDeliver.gross_revenue}, expected ${before + Number(so.total)}`);
+      const expectedRevenue = legacyFallback ? Number(so.total) : before + Number(so.total);
+      if (num0(afterDeliver.gross_revenue) !== expectedRevenue) {
+        throw new Error(`revenue after delivery ${afterDeliver.gross_revenue}, expected ${expectedRevenue}`);
       }
       if (afterDeliver.revenue_basis !== 'delivery_notes_delivered') throw new Error(`revenue_basis=${afterDeliver.revenue_basis}`);
       if (num0(afterDeliver.unbilled_revenue) !== Math.max(0, num0(afterShip.unbilled_revenue) - Number(so.total))) {
@@ -1141,6 +1147,73 @@ async function runSuite() {
         if ((await rawCall(`/v2/master/${ent.p}/nope-xyz/restore`, { method: 'POST', body: '{}' })).status !== 404) throw new Error('restore unknown should be 404');
       });
     }
+
+    // 9b. Master data: create warehouse/zone + single-record product update
+    await test('POST /v2/master/warehouses & /zones (create hierarchy)', async () => {
+      const ts = Date.now();
+      const whRes = await rawCall('/v2/master/warehouses', { method: 'POST', body: JSON.stringify({ name: `CRUD WH ${ts}`, address: 'Jl. Test', capacity: 50 }) });
+      if (whRes.status !== 201) throw new Error(`warehouse create expected 201, got ${whRes.status}`);
+      const wh = await whRes.json();
+      if (!wh.id || !wh.code) throw new Error('warehouse id/code missing');
+      if (!wh.company_name) throw new Error('warehouse not scoped to a company');
+
+      const dup = await rawCall('/v2/master/warehouses', { method: 'POST', body: JSON.stringify({ name: `CRUD WH ${ts}` }) });
+      if (dup.status !== 409) throw new Error(`duplicate warehouse name should be 409, got ${dup.status}`);
+      const blank = await rawCall('/v2/master/warehouses', { method: 'POST', body: JSON.stringify({ name: '   ' }) });
+      if (blank.status !== 400) throw new Error(`blank warehouse name should be 400, got ${blank.status}`);
+
+      const znRes = await rawCall('/v2/master/zones', { method: 'POST', body: JSON.stringify({ name: `CRUD ZN ${ts}`, warehouse_id: wh.id }) });
+      if (znRes.status !== 201) throw new Error(`zone create expected 201, got ${znRes.status}`);
+      const zn = await znRes.json();
+      if (zn.warehouse_id !== wh.id || !zn.code) throw new Error('zone not linked to warehouse / code missing');
+
+      const noWh = await rawCall('/v2/master/zones', { method: 'POST', body: JSON.stringify({ name: `CRUD ZN NO WH ${ts}` }) });
+      if (noWh.status !== 400) throw new Error(`zone without warehouse_id should be 400, got ${noWh.status}`);
+      const badWh = await rawCall('/v2/master/zones', { method: 'POST', body: JSON.stringify({ name: `CRUD ZN BAD ${ts}`, warehouse_id: 'wh-tidak-ada' }) });
+      if (badWh.status !== 400) throw new Error(`zone with unknown warehouse should be 400, got ${badWh.status}`);
+
+      const listed = await (await rawCall('/v2/master/zones')).json();
+      if (!listed.some(z => z.id === zn.id)) throw new Error('created zone not returned by GET /zones');
+
+      await rawCall(`/v2/master/zones/${zn.id}?hard=true`, { method: 'DELETE' });
+      await rawCall(`/v2/master/warehouses/${wh.id}?hard=true`, { method: 'DELETE' });
+    });
+
+    await test('PUT /v2/master/products/:id (single-record update)', async () => {
+      const ts = Date.now();
+      const sku = `CRUD-PROD-${ts}`;
+      const created = await request('/v2/master/products', {
+        method: 'POST',
+        body: JSON.stringify({ sku, name: `Produk CRUD ${ts}`, category: 'Hardware', brand: 'TestBrand', uom: 'PCS', unit_price: 1000, cost_price: 400, stock: 3, reorder_point: 2 })
+      });
+      if (!created.id) throw new Error('product create failed');
+      const id = created.id;
+
+      const updRes = await rawCall(`/v2/master/products/${id}`, { method: 'PUT', body: JSON.stringify({ name: `Produk CRUD EDIT ${ts}`, unit_price: '2750', reorder_point: 7 }) });
+      if (updRes.status !== 200) throw new Error(`product update expected 200, got ${updRes.status}`);
+      const upd = await updRes.json();
+      if (upd.name !== `Produk CRUD EDIT ${ts}`) throw new Error('name not updated');
+      if (Number(upd.unit_price) !== 2750) throw new Error('unit_price not coerced to number');
+      if (upd.sku !== sku || upd.brand !== 'TestBrand') throw new Error('untouched fields were not preserved');
+
+      const ops = await (await rawCall('/v2/master/operational')).json();
+      const opRow = (Array.isArray(ops) ? ops : ops.data || []).find(o => o.sku === sku);
+      if (!opRow || Number(opRow.reorder_point) !== 7) throw new Error('reorder_point not mirrored to product_operational');
+
+      if ((await rawCall('/v2/master/products/nope-xyz', { method: 'PUT', body: JSON.stringify({ name: 'x' }) })).status !== 404) throw new Error('update unknown product should be 404');
+      if ((await rawCall(`/v2/master/products/${id}`, { method: 'PUT', body: JSON.stringify({ name: '   ' }) })).status !== 400) throw new Error('blank product name should be 400');
+
+      const second = await request('/v2/master/products', {
+        method: 'POST',
+        body: JSON.stringify({ sku: `${sku}-B`, name: 'Produk CRUD B', category: 'Hardware' })
+      });
+      if ((await rawCall(`/v2/master/products/${second.id}`, { method: 'PUT', body: JSON.stringify({ sku }) })).status !== 409) throw new Error('duplicate SKU on update should be 409');
+
+      await rawCall(`/v2/master/products/${second.id}?hard=true`, { method: 'DELETE' });
+      await rawCall(`/v2/master/products/${id}?hard=true`, { method: 'DELETE' });
+      const after = await (await rawCall('/v2/master/products')).json();
+      if (after.some(p => p.id === id || p.id === second.id)) throw new Error('test products left behind after delete');
+    });
 
     // 10. Cleanup test order
     if (createdOrderId) {

@@ -173,6 +173,22 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
   const [editingBrand, setEditingBrand] = useState(null);
   const [editingSupplier, setEditingSupplier] = useState(null);
   const [editingClient, setEditingClient] = useState(null);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [confirmDeleteProduct, setConfirmDeleteProduct] = useState(null);
+  const [productSaving, setProductSaving] = useState(false);
+  const [productError, setProductError] = useState(null);
+  const [warehouses, setWarehouses] = useState([]);
+  const [showWhModal, setShowWhModal] = useState(false);
+  const [newWh, setNewWh] = useState({ name: '', code: '', address: '', capacity: '' });
+  const [whSaving, setWhSaving] = useState(false);
+  const [whError, setWhError] = useState(null);
+  const [showZoneModal, setShowZoneModal] = useState(false);
+  const [editingZone, setEditingZone] = useState(null);
+  const [newZone, setNewZone] = useState({ name: '', code: '', category: 'PREBUILT', warehouse_id: '' });
+  const [zoneSaving, setZoneSaving] = useState(false);
+  const [zoneError, setZoneError] = useState(null);
+  const [confirmDeleteZone, setConfirmDeleteZone] = useState(null);
+  const [hierarchyNotice, setHierarchyNotice] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null); // { kind, record }
   const [showArchived, setShowArchived] = useState(false);
 
@@ -256,6 +272,11 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
         setZones(data);
       }
     });
+    apiService.masterData.getWarehouses().then(data => {
+      if (data && Array.isArray(data)) {
+        setWarehouses(data.filter(w => String(w.status || '').toUpperCase() !== 'VOID'));
+      }
+    });
     apiService.masterData.getBrands().then(data => {
       if (data && Array.isArray(data) && data.length > 0) {
         setBrands(data);
@@ -273,31 +294,214 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
     });
   };
   useEffect(loadMasterData, []);
-  useLiveData(loadMasterData, ['products', 'bins', 'zones', 'brands', 'suppliers', 'clients']);
+  useLiveData(loadMasterData, ['products', 'bins', 'zones', 'warehouses', 'brands', 'suppliers', 'clients']);
 
-  const handleCreateProduct = (e) => {
-    e.preventDefault();
-    const created = {
-      ...newProd,
-      id: `prod-${Date.now()}`,
-      unit_price: Number(newProd.unit_price) || 0,
-      cost_price: Number(newProd.cost_price) || 0,
-      stock: Number(newProd.stock) || 0
-    };
-    const updated = [created, ...products];
-    setProducts(updated);
-    apiService.masterData.createProduct(created);
-    try {
-      localStorage.setItem('moai_v2_products', JSON.stringify(updated));
-    } catch (err) {
-      console.error('Failed to save products to localStorage', err);
+  const reloadProducts = () => apiService.masterData.getProducts().then(data => {
+    if (Array.isArray(data)) {
+      setProducts(data);
+      try { localStorage.setItem('moai_v2_products', JSON.stringify(data)); } catch (err) { console.debug(err); }
     }
-    setShowProductModal(false);
+  });
+
+  const emptyProductForm = {
+    sku: '', barcode: '', name: '', category: 'Hardware', item_type: 'SPARE_PART',
+    brand: '', uom: 'PCS', unit_price: '', cost_price: '', stock: 0,
+    is_serial: false, is_assembly: false, bin_code: ''
+  };
+
+  const openCreateProduct = () => {
+    setEditingProduct(null);
+    setProductError(null);
+    setNewProd(emptyProductForm);
+    setShowProductModal(true);
+  };
+
+  const openEditProduct = (p) => {
+    setEditingProduct(p);
+    setProductError(null);
     setNewProd({
-      sku: '', barcode: '', name: '', category: 'Processor', item_type: 'SPARE_PART',
-      brand: 'AMD', uom: 'PCS', unit_price: '', cost_price: '', stock: 10,
-      is_serial: true, is_assembly: false, bin_code: 'SP-CPU-A-01'
+      sku: p.sku || '',
+      barcode: p.barcode || '',
+      name: p.name || '',
+      category: p.category || 'Hardware',
+      item_type: p.item_type || 'SPARE_PART',
+      brand: p.brand || '',
+      uom: p.uom || 'PCS',
+      unit_price: p.unit_price ?? '',
+      cost_price: p.cost_price ?? '',
+      stock: p.stock ?? 0,
+      is_serial: !!p.is_serial,
+      is_assembly: !!p.is_assembly,
+      bin_code: p.bin_code || ''
     });
+    setShowProductModal(true);
+  };
+
+  const closeProductModal = () => {
+    setShowProductModal(false);
+    setEditingProduct(null);
+    setProductError(null);
+  };
+
+  const handleCreateProduct = async (e) => {
+    e.preventDefault();
+    setProductSaving(true);
+    setProductError(null);
+    try {
+      const payload = {
+        barcode: newProd.barcode,
+        name: String(newProd.name || '').trim(),
+        category: newProd.category,
+        item_type: newProd.item_type,
+        brand: newProd.brand,
+        uom: newProd.uom,
+        unit_price: Number(newProd.unit_price) || 0,
+        cost_price: Number(newProd.cost_price) || 0,
+        stock: Number(newProd.stock) || 0,
+        is_serial: !!newProd.is_serial,
+        is_assembly: !!newProd.is_assembly,
+        bin_code: newProd.bin_code
+      };
+      if (editingProduct) {
+        await apiService.masterData.updateProduct(editingProduct.id, payload);
+        await reloadProducts();
+        setEntityNotice({ type: 'ok', msg: isId
+          ? `Produk "${payload.name}" (${editingProduct.sku}) berhasil diperbarui.`
+          : `Product "${payload.name}" (${editingProduct.sku}) updated.` });
+      } else {
+        const created = { ...payload, sku: String(newProd.sku || '').trim() };
+        if (!created.sku) throw new Error(isId ? 'SKU wajib diisi' : 'SKU is required');
+        await apiService.masterData.createProduct(created);
+        await reloadProducts();
+        setEntityNotice({ type: 'ok', msg: isId
+          ? `Produk "${payload.name}" (${created.sku}) berhasil ditambahkan.`
+          : `Product "${payload.name}" (${created.sku}) added.` });
+      }
+      closeProductModal();
+    } catch (err) {
+      setProductError(err.message || String(err));
+    } finally {
+      setProductSaving(false);
+    }
+  };
+
+  const runDeleteProduct = async () => {
+    if (!confirmDeleteProduct) return;
+    const target = confirmDeleteProduct;
+    setProductSaving(true);
+    try {
+      await apiService.masterData.deleteProduct(target.id);
+      await reloadProducts();
+      setConfirmDeleteProduct(null);
+      setEntityNotice({ type: 'ok', msg: isId
+        ? `Produk "${target.name}" (${target.sku}) dihapus permanen.`
+        : `Product "${target.name}" (${target.sku}) permanently deleted.` });
+    } catch (err) {
+      setConfirmDeleteProduct(null);
+      setEntityNotice({ type: 'err', msg: (isId ? 'Gagal menghapus produk: ' : 'Failed to delete product: ') + (err.message || err) });
+    } finally {
+      setProductSaving(false);
+    }
+  };
+
+  // ---- Physical hierarchy CRUD (Warehouse / Zone) --------------------------
+  const reloadHierarchy = () => {
+    apiService.masterData.getZones().then(d => { if (Array.isArray(d)) setZones(d); });
+    apiService.masterData.getWarehouses().then(d => {
+      if (Array.isArray(d)) setWarehouses(d.filter(w => String(w.status || '').toUpperCase() !== 'VOID'));
+    });
+  };
+
+  const openCreateWarehouse = () => {
+    setWhError(null);
+    setNewWh({ name: '', code: '', address: '', capacity: '' });
+    setShowWhModal(true);
+  };
+
+  const handleCreateWarehouse = async (e) => {
+    e.preventDefault();
+    setWhSaving(true); setWhError(null);
+    try {
+      const name = String(newWh.name || '').trim();
+      if (!name) throw new Error(isId ? 'Nama gudang wajib diisi' : 'Warehouse name is required');
+      const payload = { name, address: newWh.address || '', capacity: Number(newWh.capacity) || 0 };
+      if (String(newWh.code || '').trim()) payload.code = String(newWh.code).trim().toUpperCase();
+      const created = await apiService.masterData.createWarehouse(payload);
+      await reloadHierarchy();
+      setShowWhModal(false);
+      setHierarchyNotice({ type: 'ok', msg: isId
+        ? `Gudang "${created.name}" (${created.code}) berhasil ditambahkan.`
+        : `Warehouse "${created.name}" (${created.code}) added.` });
+    } catch (err) {
+      setWhError(err.message || String(err));
+    } finally {
+      setWhSaving(false);
+    }
+  };
+
+  const openCreateZone = () => {
+    setZoneError(null); setEditingZone(null);
+    setNewZone({ name: '', code: '', category: 'PREBUILT', warehouse_id: (warehouses[0] && warehouses[0].id) || '' });
+    setShowZoneModal(true);
+  };
+
+  const openEditZone = (z) => {
+    setZoneError(null); setEditingZone(z);
+    setNewZone({ name: z.name || '', code: z.code || '', category: z.category || 'PREBUILT', warehouse_id: z.warehouse_id || '' });
+    setShowZoneModal(true);
+  };
+
+  const closeZoneModal = () => {
+    setShowZoneModal(false); setEditingZone(null); setZoneError(null);
+  };
+
+  const handleSaveZone = async (e) => {
+    e.preventDefault();
+    setZoneSaving(true); setZoneError(null);
+    try {
+      const name = String(newZone.name || '').trim();
+      if (!name) throw new Error(isId ? 'Nama zona wajib diisi' : 'Zone name is required');
+      if (!newZone.warehouse_id) throw new Error(isId ? 'Pilih gudang untuk zona ini' : 'Select a warehouse for this zone');
+      const payload = { name, category: newZone.category, warehouse_id: newZone.warehouse_id };
+      if (String(newZone.code || '').trim()) payload.code = String(newZone.code).trim().toUpperCase();
+      if (editingZone) {
+        await apiService.masterData.updateZone(editingZone.id, payload);
+        await reloadHierarchy();
+        setHierarchyNotice({ type: 'ok', msg: isId
+          ? `Zona "${name}" berhasil diperbarui.`
+          : `Zone "${name}" updated.` });
+      } else {
+        const created = await apiService.masterData.createZone(payload);
+        await reloadHierarchy();
+        setHierarchyNotice({ type: 'ok', msg: isId
+          ? `Zona "${created.name}" (${created.code}) berhasil ditambahkan.`
+          : `Zone "${created.name}" (${created.code}) added.` });
+      }
+      closeZoneModal();
+    } catch (err) {
+      setZoneError(err.message || String(err));
+    } finally {
+      setZoneSaving(false);
+    }
+  };
+
+  const runDeleteZone = async () => {
+    if (!confirmDeleteZone) return;
+    const target = confirmDeleteZone;
+    setZoneSaving(true);
+    try {
+      await apiService.masterData.deleteZone(target.id);
+      await reloadHierarchy();
+      setConfirmDeleteZone(null);
+      setHierarchyNotice({ type: 'ok', msg: isId
+        ? `Zona "${target.name}" dihapus.`
+        : `Zone "${target.name}" deleted.` });
+    } catch (err) {
+      setConfirmDeleteZone(null);
+      setHierarchyNotice({ type: 'err', msg: (isId ? 'Gagal menghapus zona: ' : 'Failed to delete zone: ') + (err.message || err) });
+    } finally {
+      setZoneSaving(false);
+    }
   };
 
   const handleCreateBin = (e) => {
@@ -604,7 +808,9 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
             </div>
 
             <button
-              onClick={() => setShowProductModal(true)}
+              onClick={openCreateProduct}
+              id="btn-add-product"
+              data-testid="btn-add-product"
               style={{
                 display: 'inline-flex', alignItems: 'center', gap: '0.5rem',
                 backgroundColor: 'var(--accent-color)', color: '#ffffff',
@@ -615,6 +821,17 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
               <Plus size={16} /> {isId ? 'Tambah Produk Baru' : 'Add New Product'}
             </button>
           </div>
+
+          {entityNotice && (
+            <div style={{
+              backgroundColor: entityNotice.type === 'ok' ? '#ecfdf5' : '#fee2e2',
+              color: entityNotice.type === 'ok' ? '#047857' : '#991b1b',
+              border: `1px solid ${entityNotice.type === 'ok' ? '#a7f3d0' : '#fca5a5'}`,
+              padding: '0.65rem 0.9rem', borderRadius: '0.5rem', fontWeight: '600', fontSize: '0.82rem'
+            }}>
+              {entityNotice.type === 'ok' ? '✓ ' : '⚠ '}{entityNotice.msg}
+            </div>
+          )}
 
           {/* Product Table */}
           <div style={{ 
@@ -632,6 +849,7 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                   <th style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>Stok / Satuan</th>
                   <th style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>HPP / Harga Jual</th>
                   <th style={{ padding: '0.75rem 1rem', fontWeight: '600' }}>Karakteristik</th>
+                  <th style={{ padding: '0.75rem 1rem', fontWeight: '600', textAlign: 'center' }}>{isId ? 'Aksi' : 'Actions'}</th>
                 </tr>
               </thead>
               <tbody>
@@ -687,6 +905,17 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                         )}
                       </div>
                     </td>
+                    <td style={{ padding: '0.75rem 1rem', textAlign: 'center' }}>
+                      <div style={{ display: 'inline-flex', justifyContent: 'center' }}>
+                        <EntityCardActions
+                          isId={isId}
+                          archived={false}
+                          onEdit={() => openEditProduct(p)}
+                          onDelete={() => { setEntityNotice(null); setConfirmDeleteProduct(p); }}
+                          testIdPrefix={`product-${p.id}-`}
+                        />
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -718,18 +947,74 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                 Format Barcode: &#123;zone&#125;-&#123;rack&#125;-&#123;shelf&#125;-&#123;level&#125; (Contoh: PB-A-1-01, SP-RAM-B-02)
               </div>
             </div>
-            <button
-              onClick={() => setShowBinModal(true)}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '0.5rem',
-                backgroundColor: 'var(--accent-color)', color: '#ffffff',
-                border: 'none', padding: '0.55rem 1rem', borderRadius: '0.5rem',
-                fontWeight: '600', fontSize: '0.875rem', cursor: 'pointer'
-              }}
-            >
-              <Plus size={16} /> {isId ? 'Tambah Slot Bin' : 'Add New Bin'}
-            </button>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                id="btn-add-warehouse"
+                data-testid="btn-add-warehouse"
+                onClick={openCreateWarehouse}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '0.4rem',
+                  backgroundColor: '#ffffff', color: 'var(--accent-color)',
+                  border: '1px solid var(--accent-color)', padding: '0.55rem 0.9rem', borderRadius: '0.5rem',
+                  fontWeight: '600', fontSize: '0.8rem', cursor: 'pointer'
+                }}
+              >
+                <Plus size={14} /> {isId ? 'Tambah Gudang' : 'Add Warehouse'}
+              </button>
+              <button
+                type="button"
+                id="btn-add-zone"
+                data-testid="btn-add-zone"
+                onClick={openCreateZone}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '0.4rem',
+                  backgroundColor: '#ffffff', color: 'var(--accent-color)',
+                  border: '1px solid var(--accent-color)', padding: '0.55rem 0.9rem', borderRadius: '0.5rem',
+                  fontWeight: '600', fontSize: '0.8rem', cursor: 'pointer'
+                }}
+              >
+                <Plus size={14} /> {isId ? 'Tambah Zona' : 'Add Zone'}
+              </button>
+              <button
+                onClick={() => setShowBinModal(true)}
+                id="btn-add-bin"
+                data-testid="btn-add-bin"
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '0.5rem',
+                  backgroundColor: 'var(--accent-color)', color: '#ffffff',
+                  border: 'none', padding: '0.55rem 1rem', borderRadius: '0.5rem',
+                  fontWeight: '600', fontSize: '0.875rem', cursor: 'pointer'
+                }}
+              >
+                <Plus size={16} /> {isId ? 'Tambah Slot Bin' : 'Add New Bin'}
+              </button>
+            </div>
           </div>
+
+          {hierarchyNotice && (
+            <div style={{
+              backgroundColor: hierarchyNotice.type === 'ok' ? '#ecfdf5' : '#fee2e2',
+              color: hierarchyNotice.type === 'ok' ? '#047857' : '#991b1b',
+              border: `1px solid ${hierarchyNotice.type === 'ok' ? '#a7f3d0' : '#fca5a5'}`,
+              padding: '0.65rem 0.9rem', borderRadius: '0.5rem', fontWeight: '600', fontSize: '0.82rem'
+            }}>
+              {hierarchyNotice.type === 'ok' ? '✓ ' : '⚠ '}{hierarchyNotice.msg}
+            </div>
+          )}
+
+          {warehouses.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {warehouses.map(w => (
+                <span key={w.id} style={{
+                  backgroundColor: '#eef2ff', color: '#3730a3', border: '1px solid #c7d2fe',
+                  padding: '0.3rem 0.65rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: '600'
+                }}>
+                  {isId ? 'Gudang' : 'Warehouse'}: {w.name} ({w.code})
+                </span>
+              ))}
+            </div>
+          )}
 
           {/* Zones Grid */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1rem' }}>
@@ -789,6 +1074,16 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                         {isId ? 'Belum ada bin di zona ini' : 'No bins configured'}
                       </div>
                     )}
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.25rem' }}>
+                    <EntityCardActions
+                      isId={isId}
+                      archived={String(z.status || '').toUpperCase() === 'VOID'}
+                      onEdit={() => openEditZone(z)}
+                      onDelete={() => { setHierarchyNotice(null); setConfirmDeleteZone(z); }}
+                      testIdPrefix={`zone-${z.id}-`}
+                    />
                   </div>
                 </div>
               );
@@ -1068,7 +1363,9 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
             maxWidth: '90%', padding: '1.5rem', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)'
           }}>
             <h3 style={{ margin: '0 0 1rem 0', color: 'var(--primary-color)', fontSize: '1.2rem', fontWeight: '700' }}>
-              {isId ? 'Tambah Master Produk Komputer' : 'Add Computer Product'}
+              {editingProduct
+                ? (isId ? `Ubah Master Produk (${editingProduct.sku})` : `Edit Product (${editingProduct.sku})`)
+                : (isId ? 'Tambah Master Produk Komputer' : 'Add Computer Product')}
             </h3>
             <form onSubmit={handleCreateProduct} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
@@ -1076,8 +1373,11 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                   <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>SKU</label>
                   <input
                     type="text" required placeholder="Contoh: PB-GAMING-01"
-                    value={newProd.sku} onChange={e => setNewProd({ ...newProd, sku: e.target.value })}
-                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                    value={newProd.sku}
+                    onChange={e => setNewProd({ ...newProd, sku: e.target.value })}
+                    disabled={!!editingProduct}
+                    title={editingProduct ? 'SKU tidak dapat diubah saat edit' : ''}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem', backgroundColor: editingProduct ? '#f1f5f9' : '#ffffff' }}
                   />
                 </div>
                 <div>
@@ -1163,19 +1463,31 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                 </label>
               </div>
 
+              {productError && (
+                <div style={{
+                  backgroundColor: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5',
+                  padding: '0.55rem 0.75rem', borderRadius: '0.5rem', fontWeight: '600', fontSize: '0.8rem'
+                }}>
+                  ⚠ {productError}
+                </div>
+              )}
+
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button
                   type="button"
-                  onClick={() => setShowProductModal(false)}
+                  onClick={closeProductModal}
                   style={{ padding: '0.5rem 1rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', backgroundColor: 'transparent', cursor: 'pointer' }}
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
-                  style={{ padding: '0.5rem 1.25rem', borderRadius: '0.375rem', border: 'none', backgroundColor: 'var(--accent-color)', color: '#ffffff', fontWeight: '600', cursor: 'pointer' }}
+                  id="btn-save-product"
+                  data-testid="btn-save-product"
+                  disabled={productSaving}
+                  style={{ padding: '0.5rem 1.25rem', borderRadius: '0.375rem', border: 'none', backgroundColor: 'var(--accent-color)', color: '#ffffff', fontWeight: '600', cursor: 'pointer', opacity: productSaving ? 0.6 : 1 }}
                 >
-                  Simpan Produk
+                  {productSaving ? '…' : (editingProduct ? (isId ? 'Simpan Perubahan' : 'Save Changes') : 'Simpan Produk')}
                 </button>
               </div>
             </form>
@@ -1523,6 +1835,207 @@ export default function MasterDataV2({ language, activeFeature, onFeatureChange 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: ADD WAREHOUSE */}
+      {/* ========================================================================= */}
+      {showWhModal && (
+        <div style={modalOverlay} id="add-warehouse-modal" data-testid="add-warehouse-modal">
+          <div style={{ ...modalCard, width: '460px' }}>
+            <h3 style={modalTitle}>{isId ? 'Tambah Gudang Baru' : 'Add New Warehouse'}</h3>
+            <form onSubmit={handleCreateWarehouse} style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Nama Gudang' : 'Warehouse Name'} *</label>
+                <input
+                  type="text" required placeholder={isId ? 'Contoh: Gudang Utama' : 'e.g. Main Warehouse'}
+                  value={newWh.name} onChange={e => setNewWh({ ...newWh, name: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Kode (opsional)' : 'Code (optional)'}</label>
+                  <input
+                    type="text" placeholder="WH-UTAMA"
+                    value={newWh.code} onChange={e => setNewWh({ ...newWh, code: e.target.value })}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Kapasitas (unit)' : 'Capacity (units)'}</label>
+                  <input
+                    type="number" min="0" placeholder="1000"
+                    value={newWh.capacity} onChange={e => setNewWh({ ...newWh, capacity: e.target.value })}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                  />
+                </div>
+              </div>
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Alamat' : 'Address'}</label>
+                <input
+                  type="text"
+                  value={newWh.address} onChange={e => setNewWh({ ...newWh, address: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                />
+              </div>
+              {whError && (
+                <div style={{ backgroundColor: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '0.55rem 0.75rem', borderRadius: '0.5rem', fontWeight: '600', fontSize: '0.8rem' }}>
+                  ⚠ {whError}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" onClick={() => setShowWhModal(false)} style={cancelBtn}>{isId ? 'Batal' : 'Cancel'}</button>
+                <button type="submit" id="btn-save-warehouse" data-testid="btn-save-warehouse" disabled={whSaving} style={{ ...submitBtn, opacity: whSaving ? 0.6 : 1 }}>
+                  {whSaving ? '…' : (isId ? 'Simpan Gudang' : 'Save Warehouse')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: ADD / EDIT ZONE */}
+      {/* ========================================================================= */}
+      {showZoneModal && (
+        <div style={modalOverlay} id="zone-modal" data-testid="zone-modal">
+          <div style={{ ...modalCard, width: '460px' }}>
+            <h3 style={modalTitle}>
+              {editingZone
+                ? (isId ? `Ubah Zona (${editingZone.code || editingZone.name})` : `Edit Zone (${editingZone.code || editingZone.name})`)
+                : (isId ? 'Tambah Zona Baru' : 'Add New Zone')}
+            </h3>
+            <form onSubmit={handleSaveZone} style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Nama Zona' : 'Zone Name'} *</label>
+                <input
+                  type="text" required placeholder={isId ? 'Contoh: Spare Parts' : 'e.g. Spare Parts'}
+                  value={newZone.name} onChange={e => setNewZone({ ...newZone, name: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Gudang' : 'Warehouse'} *</label>
+                  <select
+                    required value={newZone.warehouse_id}
+                    onChange={e => setNewZone({ ...newZone, warehouse_id: e.target.value })}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                  >
+                    <option value="">{isId ? '— pilih gudang —' : '— select warehouse —'}</option>
+                    {warehouses.map(w => (
+                      <option key={w.id} value={w.id}>{w.name} ({w.code})</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>Kategori</label>
+                  <select
+                    value={newZone.category}
+                    onChange={e => setNewZone({ ...newZone, category: e.target.value })}
+                    style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                  >
+                    {['PREBUILT', 'BAREBONE', 'SPARE_PART', 'QUARANTINE', 'RMA'].map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label style={{ fontSize: '0.75rem', fontWeight: '600' }}>{isId ? 'Kode (opsional)' : 'Code (optional)'}</label>
+                <input
+                  type="text" placeholder="ZONE-SPARE"
+                  value={newZone.code} onChange={e => setNewZone({ ...newZone, code: e.target.value })}
+                  style={{ width: '100%', padding: '0.45rem', borderRadius: '0.375rem', border: '1px solid var(--border-color)', fontSize: '0.85rem' }}
+                />
+              </div>
+              {zoneError && (
+                <div style={{ backgroundColor: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5', padding: '0.55rem 0.75rem', borderRadius: '0.5rem', fontWeight: '600', fontSize: '0.8rem' }}>
+                  ⚠ {zoneError}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" onClick={closeZoneModal} style={cancelBtn}>{isId ? 'Batal' : 'Cancel'}</button>
+                <button type="submit" id="btn-save-zone" data-testid="btn-save-zone" disabled={zoneSaving} style={{ ...submitBtn, opacity: zoneSaving ? 0.6 : 1 }}>
+                  {zoneSaving ? '…' : (editingZone ? (isId ? 'Simpan Perubahan' : 'Save Changes') : (isId ? 'Simpan Zona' : 'Save Zone'))}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: CONFIRM DELETE ZONE */}
+      {/* ========================================================================= */}
+      {confirmDeleteZone && (
+        <div style={modalOverlay} id="confirm-delete-zone-modal" data-testid="confirm-delete-zone-modal">
+          <div style={{ ...modalCard, width: '440px' }}>
+            <h3 style={{ ...modalTitle, color: '#b91c1c' }}>{isId ? 'Hapus Zona?' : 'Delete Zone?'}</h3>
+            <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+              <strong>{confirmDeleteZone.name}</strong>{' '}
+              <span style={{ color: 'var(--text-muted)' }}>({confirmDeleteZone.code})</span>
+              <br />
+              {isId
+                ? 'Zona akan di-void. Bin yang masih tercatat di zona ini tidak ikut terhapus; pindahkan dulu bila masih dipakai.'
+                : 'The zone will be voided. Bins still referencing this zone are not deleted; move them first if they are in use.'}
+            </p>
+            <div style={{ ...modalActions, marginTop: '0.75rem' }}>
+              <button type="button" id="btn-cancel-delete-zone" data-testid="btn-cancel-delete-zone" onClick={() => setConfirmDeleteZone(null)} style={cancelBtn}>
+                {isId ? 'Batal' : 'Cancel'}
+              </button>
+              <button type="button" id="btn-confirm-delete-zone" data-testid="btn-confirm-delete-zone" disabled={zoneSaving} onClick={runDeleteZone} style={{ ...submitBtn, backgroundColor: '#b91c1c', opacity: zoneSaving ? 0.6 : 1 }}>
+                {zoneSaving ? '…' : (isId ? 'Hapus Zona' : 'Delete Zone')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: CONFIRM DELETE PRODUCT (permanent) */}
+      {/* ========================================================================= */}
+      {confirmDeleteProduct && (
+        <div style={modalOverlay} id="confirm-delete-product-modal" data-testid="confirm-delete-product-modal">
+          <div style={{ ...modalCard, width: '460px' }}>
+            <h3 style={{ ...modalTitle, color: '#b91c1c' }}>
+              {isId ? 'Hapus Produk?' : 'Delete Product?'}
+            </h3>
+            <div style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+              <p style={{ marginTop: 0 }}>
+                <strong>{confirmDeleteProduct.name}</strong>{' '}
+                <span style={{ color: 'var(--text-muted)' }}>({confirmDeleteProduct.sku})</span>
+              </p>
+              <p>
+                {isId
+                  ? 'Produk akan dihapus permanen dari katalog, beserta data harga vendor dan profil operasional (reorder point) miliknya. Transaksi historis yang menyebut SKU ini tetap tersimpan.'
+                  : 'The product will be permanently removed from the catalogue, along with its vendor prices and operational profile (reorder point). Historical transactions referencing this SKU are kept.'}
+              </p>
+            </div>
+            <div style={{ ...modalActions, marginTop: '0.75rem' }}>
+              <button
+                type="button"
+                id="btn-cancel-delete-product"
+                data-testid="btn-cancel-delete-product"
+                onClick={() => setConfirmDeleteProduct(null)}
+                style={cancelBtn}
+              >
+                {isId ? 'Batal' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                id="btn-confirm-delete-product"
+                data-testid="btn-confirm-delete-product"
+                disabled={productSaving}
+                onClick={runDeleteProduct}
+                style={{ ...submitBtn, backgroundColor: '#b91c1c', opacity: productSaving ? 0.6 : 1 }}
+              >
+                {productSaving ? '…' : (isId ? 'Hapus Permanen' : 'Delete Permanently')}
+              </button>
+            </div>
           </div>
         </div>
       )}

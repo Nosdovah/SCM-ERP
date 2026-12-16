@@ -1690,6 +1690,105 @@ app.get('/api/v2/master/products/:id', (req, res) => {
   res.json(p);
 });
 
+// Single-record product update. The bulk PUT above replaces the whole catalogue
+// (catalogue import); the Master Data UI edits one product at a time and must
+// not have to resend every SKU. Mirrors POST: numeric fields are normalised and
+// reorder thresholds are mirrored into product_operational.
+app.put('/api/v2/master/products/:id', (req, res) => {
+  const cur = scopeCompany(v2Products, req).find(item => String(item.id) === String(req.params.id) || String(item.sku) === String(req.params.id));
+  if (!cur) return res.status(404).json({ error: 'Product not found' });
+  const body = { ...(req.body || {}) };
+  const OP_FIELDS = ['reorder_point', 'reorder_qty', 'min_stock', 'max_stock', 'safety_stock', 'abc_class', 'bin_default'];
+  const opPatch = {};
+  OP_FIELDS.forEach((k) => {
+    if (body[k] !== undefined) opPatch[k] = body[k];
+    delete body[k];
+  });
+  // Ownership and identity are never rewritten by an edit.
+  ['id', 'created_at', 'deleted_at', 'company_id', 'company_name'].forEach((k) => delete body[k]);
+  if (body.sku !== undefined) {
+    const nextSku = String(body.sku || '').trim();
+    if (!nextSku) return res.status(400).json({ error: 'sku cannot be empty' });
+    if (nextSku !== String(cur.sku)) {
+      if (scopeCompany(v2Products, req).some(p => p !== cur && String(p.sku) === nextSku)) {
+        return res.status(409).json({ error: `SKU "${nextSku}" already exists` });
+      }
+      // The operational profile is keyed by SKU — move it with the product.
+      const oldSku = String(cur.sku || '');
+      v2ProductOperational.forEach((o) => {
+        if (String(o.sku || '') === oldSku && (!o.company_name || o.company_name === cur.company_name)) o.sku = nextSku;
+      });
+      body.sku = nextSku;
+    }
+  }
+  if (body.name !== undefined && !String(body.name || '').trim()) {
+    return res.status(400).json({ error: 'name cannot be empty' });
+  }
+  if (body.name !== undefined) body.name = String(body.name).trim();
+  ['unit_price', 'cost_price', 'stock'].forEach((k) => {
+    if (body[k] !== undefined) body[k] = Number(body[k]) || 0;
+  });
+  if (cur.is_serial === true && body.is_serial === false) {
+    // Flipping a serialised SKU off would orphan its serial ledger; keep the flag.
+    delete body.is_serial;
+  }
+  Object.assign(cur, body, { updated_at: new Date().toISOString() });
+
+  if (Object.keys(opPatch).length) {
+    const sku = String(cur.sku || '').trim();
+    if (sku) {
+      const OP_NUM = ['reorder_point', 'reorder_qty', 'min_stock', 'max_stock', 'safety_stock'];
+      const patchRow = { sku, company_name: cur.company_name, updated_at: new Date().toISOString() };
+      Object.keys(opPatch).forEach((k) => {
+        patchRow[k] = OP_NUM.includes(k) ? (Number(opPatch[k]) || 0) : opPatch[k];
+      });
+      const existing = v2ProductOperational.find(o => String(o.sku || '') === sku && (!o.company_name || o.company_name === cur.company_name));
+      if (existing) Object.assign(existing, patchRow);
+      else v2ProductOperational.push({ id: `po-${Date.now()}`, ...patchRow });
+    }
+  }
+  audit(req, 'UPDATE', 'product', { id: cur.id, sku: cur.sku, fields: Object.keys(body) });
+  res.json(cur);
+});
+
+// Create endpoints for the two upper levels of the physical hierarchy
+// (warehouse → zone → bin). Bins already had POST; warehouses and zones only
+// exposed GET/PUT/DELETE, so the UI could never add one.
+function registerHierarchyCreate({ route, arr, label, idPrefix, codePrefix, validate }) {
+  app.post(route, (req, res) => {
+    const body = { ...(req.body || {}) };
+    const name = String(body.name || '').trim();
+    if (!name) return res.status(400).json({ error: `${label} name is required` });
+    // Deletion of warehouses/zones is a soft void (status VOID), so those rows
+    // must not block re-creating a record with the same name or code.
+    const live = scopeCompany(arr, req).filter(x => !x.deleted_at && String(x.status || '').toUpperCase() !== 'VOID');
+    let code = String(body.code || '').trim().toUpperCase();
+    if (!code) {
+      code = `${codePrefix}${String(name).replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)}-${Date.now().toString().slice(-3)}`;
+    }
+    if (live.some(x => String(x.code || '').toUpperCase() === code)) {
+      return res.status(409).json({ error: `${label} code "${code}" already exists` });
+    }
+    if (live.some(x => String(x.name || '').trim().toLowerCase() === name.toLowerCase())) {
+      return res.status(409).json({ error: `${label} "${name}" already exists` });
+    }
+    if (typeof validate === 'function') {
+      const bad = validate(body, req);
+      if (bad) return res.status(bad.status || 400).json({ error: bad.error });
+    }
+    const row = {
+      id: `${idPrefix}-${Date.now()}`,
+      ...body,
+      name,
+      code,
+      company_name: body.company_name || req.companyName || 'NOT ASSIGNED'
+    };
+    arr.push(row);
+    audit(req, 'CREATE', route.replace('/api/v2/', '').replace(/\//g, '_'), { id: row.id, code });
+    res.status(201).json(row);
+  });
+}
+
 app.get('/api/v2/master/warehouses', (req, res) => res.json(scopeCompany(v2Warehouses, req)));
 app.get('/api/v2/master/zones', (req, res) => res.json(scopeCompany(v2Zones, req)));
 app.get('/api/v2/master/bins', (req, res) => res.json(scopeCompany(v2Bins, req)));
@@ -1697,6 +1796,29 @@ app.post('/api/v2/master/bins', (req, res) => {
   const newBin = { id: `bin-${Date.now()}`, ...req.body };
   v2Bins.push(newBin);
   res.status(201).json(newBin);
+});
+
+registerHierarchyCreate({
+  route: '/api/v2/master/warehouses',
+  arr: v2Warehouses,
+  label: 'Warehouse',
+  idPrefix: 'wh',
+  codePrefix: 'WH-'
+});
+registerHierarchyCreate({
+  route: '/api/v2/master/zones',
+  arr: v2Zones,
+  label: 'Zone',
+  idPrefix: 'zone',
+  codePrefix: 'ZONE-',
+  validate: (body, req) => {
+    const whId = String(body.warehouse_id || '').trim();
+    if (!whId) return { status: 400, error: 'warehouse_id is required for a zone' };
+    const wh = scopeCompany(v2Warehouses, req).find(w => String(w.id) === whId || String(w.code) === whId);
+    if (!wh) return { status: 400, error: `warehouse "${whId}" not found` };
+    body.warehouse_id = wh.id;
+    return null;
+  }
 });
 // ---------------------------------------------------------------------------
 // Master-entity CRUD (Brands / Suppliers / Clients)
