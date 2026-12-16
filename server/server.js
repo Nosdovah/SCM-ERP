@@ -10,9 +10,12 @@ import { bindSupabase, collection, ensureReady, persistAll, registerSeed, status
 import { defaultSeed, DEMO_COMPANY_NAME } from './seedData.js';
 import { getPool, createCompat, changes, ensureLocalSchema } from './db.js';
 
-// Auto-load .env file if it exists at project root
-const envPath = path.resolve(process.cwd(), '.env');
-if (fs.existsSync(envPath)) {
+// Auto-load env files at project root: .env.local wins over .env (Vite
+// convention; `neon deploy` pulls DATABASE_URL / DATABASE_URL_UNPOOLED into
+// .env.local). Real process env always wins over both.
+for (const envFile of ['.env.local', '.env']) {
+  const envPath = path.resolve(process.cwd(), envFile);
+  if (!fs.existsSync(envPath)) continue;
   try {
     const envData = fs.readFileSync(envPath, 'utf8');
     envData.split(/\r?\n/).forEach(line => {
@@ -32,7 +35,7 @@ if (fs.existsSync(envPath)) {
       }
     });
   } catch (err) {
-    console.error('Error reading .env file:', err);
+    console.error(`Error reading ${envFile} file:`, err);
   }
 }
 

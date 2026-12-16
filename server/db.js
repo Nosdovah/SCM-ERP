@@ -39,8 +39,8 @@ function loadEnv(file) {
     }
   } catch { /* ignore */ }
 }
+loadEnv('.env.local'); // .env.local wins over .env (Vite convention)
 loadEnv('.env');
-loadEnv('.env.local');
 
 const { Pool } = pg;
 
@@ -90,24 +90,31 @@ export async function ping() {
 // The DDL is embedded (server/schema.js) because serverless bundles do not ship
 // loose .sql files.
 let schemaState = { applied: false, reason: null };
+let schemaPromise = null;
 
 export async function ensureLocalSchema() {
   if (!pool) return { applied: false, reason: 'no pool' };
   if (schemaState.applied) return schemaState;
-  try {
-    const { rows } = await pool.query("select to_regclass('public.orders') as t");
-    if (rows[0] && rows[0].t) {
-      schemaState = { applied: false, reason: 'already present' };
-      return schemaState;
+  // Single-flight: server.js and store.js both bootstrap on a fresh database;
+  // two concurrent CREATE TABLE runs collide on pg_type's unique index.
+  if (schemaPromise) return schemaPromise;
+  schemaPromise = (async () => {
+    try {
+      const { rows } = await pool.query("select to_regclass('public.orders') as t");
+      if (rows[0] && rows[0].t) {
+        schemaState = { applied: false, reason: 'already present' };
+        return schemaState;
+      }
+      await pool.query(LOCAL_SCHEMA_SQL);
+      schemaState = { applied: true, reason: 'created' };
+      console.log('[db] applied local schema (fresh database bootstrapped)');
+    } catch (err) {
+      schemaState = { applied: false, reason: err?.message || String(err) };
+      console.warn('[db] schema bootstrap failed:', schemaState.reason);
     }
-    await pool.query(LOCAL_SCHEMA_SQL);
-    schemaState = { applied: true, reason: 'created' };
-    console.log('[db] applied local schema (fresh database bootstrapped)');
-  } catch (err) {
-    schemaState = { applied: false, reason: err?.message || String(err) };
-    console.warn('[db] schema bootstrap failed:', schemaState.reason);
-  }
-  return schemaState;
+    return schemaState;
+  })();
+  try { return await schemaPromise; } finally { schemaPromise = null; }
 }
 
 // ---- ident quoting ----------------------------------------------------------

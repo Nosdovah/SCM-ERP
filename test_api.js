@@ -642,7 +642,14 @@ async function runSuite() {
 
     await test('Shipping a serialised unit marks its serial SHIPPED', async () => {
       const prods = listOf(await request('/v2/master/products'));
-      const serialSku = prods.find((p) => p.is_serial && Number(p.stock) > 0);
+      // Only a SKU that actually has an IN_STOCK serial can be marked SHIPPED by
+      // the ship handler; freshly bootstrapped tenants seed serials for a subset
+      // of their serialised products, so pick from that subset.
+      const serialsNow = listOf(await request('/v2/inventory/serials'));
+      const serialisedSkus = new Set(serialsNow
+        .filter((s) => String(s.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK')
+        .map((s) => s.sku));
+      const serialSku = prods.find((p) => p.is_serial && Number(p.stock) > 0 && serialisedSkus.has(p.sku));
       if (!serialSku) {
         console.log('\n   (no serialised stock in this tenant — skipped)');
         return;
