@@ -224,7 +224,7 @@ function App() {
         <main className="main-content">
           {/* End-to-end process flow guide (across the function-grouped modules) */}
           {['inventory', 'scm', 'assembly', 'outbound', 'finance', 'master_data'].includes(currentView) && (
-            <FlowGuide currentView={currentView} currentFeature={currentFeature} />
+            <FlowGuide currentView={currentView} currentFeature={currentFeature} language={language} />
           )}
           {/* Content Area */}
           <div className="content-area">
