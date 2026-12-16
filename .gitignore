@@ -37,3 +37,4 @@ playwright-report/
 blob-report/
 qa_screenshots/
 *.pdf
+.neon
