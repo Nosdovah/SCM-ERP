@@ -1592,15 +1592,24 @@ app.get('/api/v2/master/products', async (req, res) => {
 
 app.post('/api/v2/master/products', async (req, res) => {
   const body = { ...(req.body || {}) };
+  // A product without a SKU is unreachable from every stock operation (QA run 8 H4).
+  const sku = String(body.sku || '').trim();
+  if (!sku) return res.status(400).json({ error: 'sku is required', code: 'SKU_REQUIRED' });
+  const owner = body.company_name || req.companyName;
+  const dup = v2Products.find((p) => visibleTo(p, req) && !p.deleted_at && String(p.sku || '').trim().toLowerCase() === sku.toLowerCase());
+  if (dup) {
+    return res.status(409).json({ error: `SKU "${sku}" already exists`, code: 'SKU_DUPLICATE', existing_id: dup.id });
+  }
+  body.sku = sku;
   const { reorder_point, reorder_qty, min_stock, max_stock, safety_stock, abc_class, bin_default } = body;
   ['reorder_point', 'reorder_qty', 'min_stock', 'max_stock', 'safety_stock', 'abc_class', 'bin_default']
     .forEach((k) => delete body[k]);
   const newProduct = {
-    id: `prod-${Date.now()}`,
+    id: `prod-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     ...body,
     // Ownership: an untagged row reads as DEMO data and disappears for the
     // tenant that just created it (QA simulasi tenant leak).
-    company_name: body.company_name || req.companyName,
+    company_name: owner,
     unit_price: Number(body.unit_price) || 0,
     cost_price: Number(body.cost_price) || 0,
     stock: Number(body.stock) || 0,
@@ -1631,11 +1640,32 @@ app.post('/api/v2/master/products', async (req, res) => {
     }
   }
 
+  const recordOpening = (prodRow) => {
+    const openingQty = Number(prodRow.stock) || 0;
+    if (!(openingQty > 0)) return;
+    const mov = {
+      id: `mov-open-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      company_name: prodRow.company_name || owner,
+      movement_type: 'ADJ_IN',
+      product_name: prodRow.name,
+      sku: prodRow.sku,
+      qty: openingQty,
+      bin_code: prodRow.bin_code || 'PB-A-1-01',
+      ref_doc: `OPENING-${prodRow.sku}`,
+      unit_cost: Number(prodRow.cost_price) || 0,
+      note: 'Saldo awal produk baru',
+      created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+      created_by: owner
+    };
+    v2Movements.unshift(stampRow(mov, req));
+  };
+
   if (supabase) {
     try {
       const { data, error } = await supabase.from('products').insert([newProduct]).select().single();
       if (!error && data) {
         v2Products.unshift(data);
+        recordOpening(data);
         return res.status(201).json(data);
       }
     } catch {
@@ -1643,6 +1673,7 @@ app.post('/api/v2/master/products', async (req, res) => {
     }
   }
   v2Products.unshift(newProduct);
+  recordOpening(newProduct);
   res.status(201).json(newProduct);
 });
 
@@ -1673,7 +1704,15 @@ app.put('/api/v2/master/products', async (req, res) => {
     created_at: p.created_at || now
   }));
   if (normalized.some(p => !p.sku)) {
-    return res.status(400).json({ error: 'Every product must have a non-empty sku' });
+    return res.status(400).json({ error: 'Every product must have a non-empty sku', code: 'SKU_REQUIRED' });
+  }
+  const seenSku = new Set();
+  for (const p of normalized) {
+    const key = p.sku.toLowerCase();
+    if (seenSku.has(key)) {
+      return res.status(409).json({ error: `Duplicate SKU "${p.sku}" in import`, code: 'SKU_DUPLICATE', sku: p.sku });
+    }
+    seenSku.add(key);
   }
 
   // Replace the collection contents in place (keeps the stable reference used by
@@ -2481,28 +2520,36 @@ app.get('/api/v2/inventory/adjustments', (req, res) => {
 });
 
 app.post('/api/v2/inventory/adjustments', (req, res) => {
-  const { product_sku, bin_code, qty, reason, note } = req.body;
-  const prod = v2Products.find(p => p.sku === product_sku);
-  const numQty = Number(qty) || 0;
-  const movType = numQty >= 0 ? 'ADJ_IN' : 'ADJ_OUT';
-
-  const mov = {
-    id: `mov-${Date.now()}`,
-    company_name: req.companyName,
-    movement_type: movType,
-    product_name: prod ? prod.name : product_sku,
-    qty: numQty,
-    bin_code: bin_code,
-    ref_doc: `ADJ-${Date.now().toString().slice(-4)}`,
-    unit_cost: prod ? prod.cost_price : 0,
-    note: `${reason}: ${note || ''}`,
-    created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
-    created_by: 'Supervisor'
-  };
-
-  v2Movements.unshift(stampRow(mov, req));
-  if (prod) prod.stock = Math.max(0, prod.stock + numQty);
-  res.status(201).json({ success: true, movement: mov });
+  const b = req.body || {};
+  const sku = String(b.product_sku || b.sku || '').trim();
+  const binCode = String(b.bin_code || '').trim();
+  const qty = Number(b.qty);
+  if (!sku) return res.status(400).json({ error: 'product_sku is required', code: 'ADJ_NO_SKU' });
+  if (!Number.isFinite(qty) || qty === 0) {
+    return res.status(400).json({ error: 'qty must be a non-zero number', code: 'ADJ_BAD_QTY' });
+  }
+  const prod = v2Products.find(p => visibleTo(p, req) && String(p.sku) === sku && !p.deleted_at);
+  if (!prod) return res.status(404).json({ error: `SKU ${sku} not found for this tenant`, code: 'ADJ_SKU_NOT_FOUND' });
+  if (binCode && !v2Bins.some(bn => visibleTo(bn, req) && String(bn.code || bn.name) === binCode)) {
+    return res.status(400).json({ error: `Bin ${binCode} not found for this tenant`, code: 'ADJ_BAD_BIN' });
+  }
+  const refDoc = b.ref_doc || `ADJ-${Date.now().toString().slice(-6)}`;
+  const out = applyStockMovement({
+    req,
+    sku,
+    qty: Math.abs(qty),
+    direction: qty > 0 ? 'IN' : 'OUT',
+    type: qty > 0 ? 'ADJ_IN' : 'ADJ_OUT',
+    bin_code: binCode || prod.bin_code,
+    ref_doc: refDoc,
+    unit_cost: prod.cost_price,
+    note: `${b.reason || 'Adjustment'}${b.note ? ': ' + b.note : ''}`,
+    created_by: req.user?.email || 'Supervisor'
+  });
+  if (out.error) return res.status(out.error.status).json(out.error.body);
+  const mov = { ...out.movement, product_sku: sku };
+  out.movement.product_sku = sku;
+  res.status(201).json({ success: true, movement: mov, stock: Number(out.prod?.stock ?? prod.stock) });
 });
 
 // Bulk stock setup — set the ABSOLUTE on-hand quantity for many SKUs in one shot.
@@ -2539,7 +2586,7 @@ app.post('/api/v2/inventory/stock-setup', (req, res) => {
     const sku = String((raw && raw.sku) || '').trim();
     if (!sku) { skipped.push({ sku: '', reason: 'missing sku' }); continue; }
 
-    const prod = v2Products.find(p => p.sku === sku);
+    const prod = v2Products.find(p => visibleTo(p, req) && p.sku === sku);
     if (!prod) { skipped.push({ sku, reason: 'sku not found' }); continue; }
 
     const target = Math.max(0, Math.trunc(Number(raw.qty) || 0));
@@ -2705,25 +2752,57 @@ app.post('/api/v2/scm/purchase-orders', (req, res) => {
   res.status(201).json(newPO);
 });
 
+const PO_STATUS_FLOW = ['DRAFT', 'PENDING', 'APPROVED', 'ORDERED', 'SENT', 'PARTIAL', 'FULL', 'RECEIVED', 'CLOSED'];
+function guardPoTransition(curStatus, nextStatus) {
+  const cur = String(curStatus || 'DRAFT').toUpperCase();
+  const next = String(nextStatus || '').toUpperCase();
+  if (!next || next === cur) return null;
+  if (!PO_STATUS_FLOW.includes(next) && next !== 'CANCELLED') {
+    return { status: 400, body: { error: `Unknown PO status "${next}"`, code: 'PO_BAD_STATUS' } };
+  }
+  if (cur === 'CLOSED' || cur === 'CANCELLED') {
+    return { status: 409, body: { error: `PO is ${cur} and cannot change status`, code: 'PO_STATUS_LOCKED', status: cur } };
+  }
+  const from = PO_STATUS_FLOW.indexOf(cur);
+  const to = PO_STATUS_FLOW.indexOf(next);
+  if (next !== 'CANCELLED' && from !== -1 && to !== -1 && to < from) {
+    return {
+      status: 409,
+      body: { error: `PO status cannot move backwards from ${cur} to ${next}`, code: 'PO_STATUS_BACKWARD', status: cur }
+    };
+  }
+  return null;
+}
 app.patch('/api/v2/scm/purchase-orders/:id/status', (req, res) => {
-  const po = v2PurchaseOrders.find(p => p.id === req.params.id || p.po_number === req.params.id);
+  const po = v2PurchaseOrders.find(p => visibleTo(p, req) && (p.id === req.params.id || p.po_number === req.params.id));
   if (!po) return res.status(404).json({ error: 'Purchase Order not found' });
-  po.status = req.body.status || po.status;
+  const blocked = guardPoTransition(po.status, req.body.status);
+  if (blocked) return res.status(blocked.status).json(blocked.body);
+  if (req.body.status) po.status = String(req.body.status).toUpperCase();
   res.json(po);
 });
 
 app.get('/api/v2/scm/requisitions', (req, res) => res.json(scopeCompany(v2Requisitions, req)));
 
 app.post('/api/v2/scm/requisitions', (req, res) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) return res.status(400).json({ error: 'Requisition requires at least one item', code: 'PR_NO_ITEMS' });
+  for (const it of items) {
+    if (!String(it.sku || '').trim()) return res.status(400).json({ error: 'Requisition item requires sku', code: 'PR_LINE_BAD_SKU' });
+    if (!(Number(it.qty) > 0)) return res.status(400).json({ error: `Requisition qty for ${it.sku} must be greater than 0`, code: 'PR_LINE_BAD_QTY' });
+  }
   const newPR = {
     id: `pr-${Date.now()}`,
     pr_number: `PR-AUTO-${Math.floor(100 + Math.random() * 900)}`,
-    source: req.body.source || 'AUTO_REORDER',
+    source: b.source || 'AUTO_REORDER',
     status: 'OPEN',
     generated_at: new Date().toISOString(),
-    ...req.body
+    ...b,
+    items,
+    company_name: b.company_name || req.companyName
   };
-  v2Requisitions.unshift(newPR);
+  v2Requisitions.unshift(stampRow(newPR, req));
   res.status(201).json(newPR);
 });
 
@@ -2733,6 +2812,7 @@ app.post('/api/v2/scm/requisitions/:id/convert', (req, res) => {
 
   pr.status = 'CONVERTED';
   const prItems = Array.isArray(pr.items) ? pr.items : [];
+  if (!prItems.length) return res.status(400).json({ error: 'Requisition has no items to convert', code: 'PR_NO_ITEMS' });
   const itemsTotal = prItems.reduce((sum, li) => {
     const prod = v2Products.find(p => p.sku === li.sku);
     return sum + ((Number(li.qty) || 0) * (Number(prod?.cost_price) || 0));
@@ -3128,24 +3208,44 @@ app.post('/api/v2/assembly/boms', (req, res) => {
   const sameTarget = v2BOMs
     .map((b, idx) => ({ b, idx }))
     .filter(({ b }) => visibleTo(b, req) && String(b.target_sku || b.output_sku || '').trim() === sku);
-  if (incoming.id && sameTarget.length && !sameTarget.some(({ b }) => String(b.id) === String(incoming.id))) {
+  if (sameTarget.length && !sameTarget.some(({ b }) => incoming.id && String(b.id) === String(incoming.id))) {
     // Two recipes for one output SKU silently produce two costs and a random
-    // winner at assembly time (QA outbound F6).
+    // winner at assembly time (QA outbound F6 / run 8 M3).
     return res.status(409).json({
       error: `A BOM for ${sku} already exists (${sameTarget[0].b.id}); update that recipe or use PUT /api/v2/assembly/boms/${sameTarget[0].b.id}`,
       code: 'BOM_DUPLICATE_TARGET',
       existing_id: sameTarget[0].b.id
     });
   }
+  const rawComponents = Array.isArray(incoming.components) ? incoming.components : [];
+  if (!rawComponents.length) {
+    return res.status(400).json({ error: 'BOM requires at least one component', code: 'BOM_NO_COMPONENTS' });
+  }
+  const components = [];
+  for (const c of rawComponents) {
+    const csku = String((c && (c.component_sku || c.sku || c.product_sku)) || '').trim();
+    const qty = Number(c && c.qty);
+    if (!csku) return res.status(400).json({ error: 'BOM component requires component_sku', code: 'BOM_BAD_COMPONENT' });
+    if (!(qty > 0)) return res.status(400).json({ error: `BOM component qty for ${csku} must be greater than 0`, code: 'BOM_BAD_COMPONENT_QTY' });
+    const cp = v2Products.find(p => visibleTo(p, req) && String(p.sku) === csku && !p.deleted_at);
+    if (!cp) {
+      return res.status(400).json({ error: `BOM component SKU ${csku} does not exist for this tenant`, code: 'BOM_COMPONENT_NOT_FOUND', sku: csku });
+    }
+    components.push({ ...c, component_sku: csku, sku: csku, name: c.name || c.component_name || cp.name, qty });
+  }
   const existing = sameTarget.length ? sameTarget[0].idx : -1;
+  const prev = existing >= 0 ? v2BOMs[existing] : {};
   const recipe = {
+    ...prev,
     ...incoming,
     target_sku: sku,
     output_sku: incoming.output_sku || sku,
     company_name: req.companyName || incoming.company_name,
     id: incoming.id || (existing >= 0 ? v2BOMs[existing].id : `bom-${Date.now()}-${Math.floor(Math.random() * 100000)}`),
     version: incoming.version || (existing >= 0 ? v2BOMs[existing].version : 'v1.0'),
-    components: Array.isArray(incoming.components) ? incoming.components : []
+    labor_cost: incoming.labor_cost ?? prev.labor_cost ?? 0,
+    overhead_cost: incoming.overhead_cost ?? prev.overhead_cost ?? 0,
+    components
   };
   if (existing >= 0) v2BOMs[existing] = recipe;
   else v2BOMs.unshift(recipe);
@@ -3972,7 +4072,7 @@ function arBillingView(inv, req) {
     tax_rate: rate,
     tax_amount: tax,
     total,
-    balance: paid ? 0 : Math.max(numOr0(inv.balance), total),
+    balance: paid ? 0 : Math.max(0, inv.balance != null ? numOr0(inv.balance) : total - numOr0(inv.paid_amount)),
     term,
     client_term: client?.payment_terms || null,
     term_days: invDays,
@@ -4434,25 +4534,43 @@ app.get('/api/v2/finance/cogs', (req, res) => {
 app.get('/api/v2/finance/ap-bills', (req, res) => res.json(liveCompany(v2ApBills, req)));
 
 app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
-  const bill = v2ApBills.find(b => b.id === req.params.id || b.bill_no === req.params.id);
-  if (!bill) return res.status(404).json({ error: 'AP Bill not found' });
-
-  bill.status = 'PAID';
-  bill.paid_at = new Date().toISOString();
-
+  const bill = v2ApBills.find(b => visibleTo(b, req) && (b.id === req.params.id || b.bill_no === req.params.id));
+  if (!bill) return res.status(404).json({ error: 'AP Bill not found', code: 'AP_NOT_FOUND' });
+  const st = String(bill.status || '').toLowerCase();
+  if (st === 'paid') return res.status(409).json({ error: 'AP bill is already paid', code: 'AP_ALREADY_PAID' });
+  const paidAmount = numOr0(bill.paid_amount);
+  const due = Math.max(0, bill.balance != null ? numOr0(bill.balance) : numOr0(bill.amount) - paidAmount);
+  if (!(due > 0)) return res.status(409).json({ error: 'AP bill has no outstanding balance', code: 'AP_ALREADY_PAID' });
+  const rawAmount = req.body && req.body.amount;
+  const amount = rawAmount === undefined || rawAmount === null || rawAmount === '' ? due : Number(rawAmount);
+  if (!Number.isFinite(amount) || !(amount > 0)) {
+    return res.status(400).json({ error: 'Payment amount must be greater than 0', code: 'PAY_BAD_AMOUNT', outstanding: due });
+  }
+  if (amount > due) {
+    return res.status(409).json({ error: `Payment exceeds outstanding balance ${due}`, code: 'PAY_OVERPAY', outstanding: due });
+  }
+  const now = new Date().toISOString();
+  bill.paid_amount = Math.round((paidAmount + amount) * 100) / 100;
+  bill.balance = Math.max(0, Math.round((due - amount) * 100) / 100);
+  const full = bill.balance <= 0;
+  bill.status = full ? 'paid' : 'partial';
+  bill.paid_at = full ? now : null;
   const payRecord = {
-    id: `pay-${Date.now()}`,
+    id: `pay-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     payment_number: `PAY-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    company_name: bill.company_name || req.companyName,
     type: 'AP',
+    ref_id: bill.id,
     ref_bill_id: bill.id,
-    amount: bill.amount,
+    ref_bill_no: bill.bill_no,
+    amount,
     currency: bill.currency || 'IDR',
-    method: req.body.method || 'transfer',
-    paid_at: bill.paid_at
+    method: (req.body && req.body.method) || 'transfer',
+    paid_at: now
   };
-  v2Payments.unshift(payRecord);
-
-  res.json({ success: true, message: `Payment completed for ${bill.bill_no}`, bill, payment: payRecord });
+  v2Payments.unshift(stampRow(payRecord, req));
+  audit(req, 'PAY', 'ap_bills', { id: bill.id, bill_no: bill.bill_no, amount, balance: bill.balance, status: bill.status });
+  res.json({ success: true, message: `Payment recorded for ${bill.bill_no}`, bill, payment: payRecord, balance: bill.balance });
 });
 
 app.get('/api/v2/company/profile', (req, res) => {
@@ -4549,20 +4667,70 @@ app.get('/api/v2/finance/ar-invoices/:id/print', (req, res) => {
   res.send(renderInvoiceHtml(view, profile));
 });
 
+function arOutstanding(inv, req) {
+  const view = arBillingView(inv, req);
+  const paidAmount = numOr0(inv.paid_amount);
+  const rawBalance = inv.balance != null ? numOr0(inv.balance) : numOr0(view.total) - paidAmount;
+  return { total: numOr0(view.total), paidAmount, due: Math.max(0, rawBalance) };
+}
+
 app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
   const inv = findArInvoice(req.params.id, req);
   if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
+  const st = String(inv.status || '').toLowerCase();
+  if (st === 'void') return res.status(409).json({ error: 'Invoice is void', code: 'AR_VOID' });
+  if (st === 'paid') return res.status(409).json({ error: 'Invoice is already paid', code: 'AR_ALREADY_PAID' });
 
-  inv.status = 'paid';
-  inv.paid_at = new Date().toISOString();
-  audit(req, 'PAY', 'ar_invoices', { id: inv.id });
-  res.json({ success: true, invoice: inv });
+  const { due, paidAmount } = arOutstanding(inv, req);
+  if (!(due > 0)) return res.status(409).json({ error: 'Invoice has no outstanding balance', code: 'AR_ALREADY_PAID' });
+  const rawAmount = req.body && req.body.amount;
+  const amount = rawAmount === undefined || rawAmount === null || rawAmount === '' ? due : Number(rawAmount);
+  if (!Number.isFinite(amount) || !(amount > 0)) {
+    return res.status(400).json({ error: 'Payment amount must be greater than 0', code: 'PAY_BAD_AMOUNT', outstanding: due });
+  }
+  if (amount > due) {
+    return res.status(409).json({ error: `Payment exceeds outstanding balance ${due}`, code: 'PAY_OVERPAY', outstanding: due });
+  }
+  const now = new Date().toISOString();
+  inv.paid_amount = Math.round((paidAmount + amount) * 100) / 100;
+  inv.balance = Math.max(0, Math.round((due - amount) * 100) / 100);
+  const full = inv.balance <= 0;
+  inv.status = full ? 'paid' : 'partial';
+  inv.paid_at = full ? now : null;
+  const payRecord = {
+    id: `pay-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    payment_number: `PAY-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    company_name: inv.company_name || req.companyName,
+    type: 'AR',
+    ref_id: inv.id,
+    ref_inv_no: inv.inv_no,
+    ref_bill_id: inv.id,
+    amount,
+    currency: inv.currency || 'IDR',
+    method: (req.body && req.body.method) || 'transfer',
+    paid_at: now
+  };
+  v2Payments.unshift(stampRow(payRecord, req));
+  audit(req, 'PAY', 'ar_invoices', { id: inv.id, inv_no: inv.inv_no, amount, balance: inv.balance, status: inv.status });
+  res.json({ success: true, invoice: inv, payment: payRecord, balance: inv.balance });
 });
 
 app.get('/api/v2/finance/payments', (req, res) => res.json(scopeCompany(v2Payments, req)));
 app.post('/api/v2/finance/payments', (req, res) => {
-  const pay = { id: `pay-${Date.now()}`, ...req.body, paid_at: new Date().toISOString() };
-  v2Payments.unshift(pay);
+  const b = req.body || {};
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || !(amount > 0)) {
+    return res.status(400).json({ error: 'Payment amount must be greater than 0', code: 'PAY_BAD_AMOUNT' });
+  }
+  const pay = {
+    id: `pay-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    payment_number: b.payment_number || `PAY-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    ...b,
+    amount,
+    company_name: b.company_name || req.companyName,
+    paid_at: b.paid_at || new Date().toISOString()
+  };
+  v2Payments.unshift(stampRow(pay, req));
   res.status(201).json(pay);
 });
 
@@ -5227,13 +5395,19 @@ app.post('/api/v2/rpc/transfer-stock', async (req, res) => {
 });
 
 app.post('/api/v2/rpc/allocate-so', async (req, res) => {
-  const { so_id } = req.body;
-  if (!so_id) return res.status(400).json({ error: 'so_id is required' });
+  const b = req.body || {};
+  const soRef = String(b.so_id || b.so_number || '').trim();
+  if (!soRef) return res.status(400).json({ error: 'so_id (or so_number) is required', code: 'SO_REF_REQUIRED' });
+  const so = v2SalesOrders.find(s => visibleTo(s, req) && (String(s.id) === soRef || String(s.so_number) === soRef));
+  if (!so) return res.status(404).json({ error: `Sales order ${soRef} not found for this tenant`, code: 'SO_NOT_FOUND' });
+  if (SO_LOCKED_STATUSES.includes(String(so.status || '').toUpperCase())) {
+    return res.status(409).json({ error: `Sales order is ${so.status} and cannot be re-allocated`, code: 'SO_LOCKED', status: so.status });
+  }
 
   if (supabase) {
     try {
       const { data, error } = await supabase.rpc('rpc_allocate_so', {
-        p_so_id: so_id
+        p_so_id: so.id
       });
       if (!error) return res.json(data);
     } catch (err) {
@@ -5241,9 +5415,8 @@ app.post('/api/v2/rpc/allocate-so', async (req, res) => {
     }
   }
 
-  const so = v2SalesOrders.find(s => s.id === so_id);
-  if (so) so.status = 'ALLOCATED';
-  res.json({ success: true, so_id, status: 'ALLOCATED', message: 'SO allocated successfully' });
+  so.status = 'ALLOCATED';
+  res.json({ success: true, so_id: so.id, so_number: so.so_number, status: 'ALLOCATED', message: 'SO allocated successfully' });
 });
 
 app.post('/api/v2/rpc/ship-order', async (req, res) => {

@@ -145,10 +145,14 @@ const main = async () => {
   });
   const tokenB = other.json?.session?.token || other.json?.token;
   const own = (list3.json || []).find((b) => b.target_sku === target);
+  const partB = `R7-CMP-${stamp}-9`;
+  await call('POST', '/v2/master/products', {
+    sku: partB, name: 'Komponen tenant B', uom: 'UNIT', stock: 0, category: 'QA7'
+  }, tokenB);
   const clashB = await call('POST', '/v2/assembly/boms', {
     target_sku: target,
     target_name: 'Resep tenant B',
-    components: [{ sku: `R7-CMP-${stamp}-9`, qty: 9, uom: 'UNIT' }]
+    components: [{ sku: partB, qty: 9, uom: 'UNIT' }]
   }, tokenB);
   check('Tenant B bisa membuat BOM dengan SKU yang sama', clashB.status === 201, `status ${clashB.status}`);
   const listA = await call('GET', '/v2/assembly/boms', undefined, token);
