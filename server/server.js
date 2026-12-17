@@ -2359,6 +2359,41 @@ app.post('/api/v2/inventory/serials', (req, res) => {
   res.status(201).json(newSN);
 });
 
+// Serial-tracked (is_serial) SKUs must never move stock anonymously. Goods
+// receipt and assembly already create one serial per unit; this covers the
+// other entry/exit paths: QC release from a GRN and shipping a serialised SKU
+// that has fewer registered IN_STOCK serials than the quantity leaving
+// (QA E2E F3: a serial-flagged product was sold without any serial on record).
+function registerMissingSerials(req, { sku, prod, qty, refDoc, binCode, unitCost, provided }) {
+  const created = [];
+  const count = Math.max(0, Number(qty) || 0);
+  if (!count) return created;
+  const list = Array.isArray(provided) ? provided : [];
+  for (let i = 0; i < count; i += 1) {
+    const raw = list[i];
+    const given = typeof raw === 'string' ? raw : raw?.serial_no || raw?.serial;
+    const serialNo = String(given || `SN-${sku}-${refDoc || 'AUTO'}-${i + 1}`).trim();
+    if (!serialNo || serialNo === 'SN---') continue;
+    if (v2Serials.some((s) => visibleTo(s, req) && String(s.serial_no).toUpperCase() === serialNo.toUpperCase())) continue;
+    const rec = {
+      id: `sn-${Date.now()}-${i}-${Math.floor(Math.random() * 1000)}`,
+      company_name: prod?.company_name || req.companyName,
+      serial_no: serialNo,
+      sku,
+      product_name: prod?.name || sku,
+      status: 'IN_STOCK',
+      bin_code: binCode || prod?.bin_code || 'PB-A-1-01',
+      ref_doc: refDoc || null,
+      unit_cost: unitCost || 0,
+      auto_generated: true,
+      created_at: new Date().toISOString()
+    };
+    v2Serials.unshift(stampRow(rec, req));
+    created.push(rec);
+  }
+  return created;
+}
+
 app.get('/api/v2/inventory/transfers', (req, res) => {
   const trfMovements = scopeCompany(v2Movements, req).filter(m => m.movement_type.startsWith('TRF_'));
   res.json(trfMovements);
@@ -2847,6 +2882,19 @@ app.post('/api/v2/scm/qc-inspections/:id/action', (req, res) => {
         .find(x => (x.sku || x.product_sku) === ln.sku);
       const unitCost = numOr0(ln.unit_cost) || linePrice(poLine || {}) || numOr0(prod?.cost_price);
       if (prod) prod.stock = (Number(prod.stock) || 0) + qty;
+      if (prod?.is_serial) {
+        registerMissingSerials(req, {
+          sku: ln.sku,
+          prod,
+          qty,
+          refDoc: targetGR?.gr_number || 'GRN',
+          binCode: ln.bin_code || target_bin,
+          unitCost,
+          // Explicit serials from the QC form belong to the single-line case;
+          // multi-line receipts get generated per-unit numbers tied to the GRN.
+          provided: rawLines.length === 1 ? inspection.serials : undefined
+        });
+      }
       apAmount += unitCost * qty;
       movements.push({
         id: `mov-${Date.now()}-${movements.length}`,
@@ -3041,7 +3089,7 @@ app.post('/api/v2/assembly/boms', (req, res) => {
   const recipe = {
     ...incoming,
     company_name: req.companyName || incoming.company_name,
-    id: incoming.id || (existing >= 0 ? v2BOMs[existing].id : `bom-${Date.now()}`),
+    id: incoming.id || (existing >= 0 ? v2BOMs[existing].id : `bom-${Date.now()}-${Math.floor(Math.random() * 100000)}`),
     version: incoming.version || 'v1.0',
     components: Array.isArray(incoming.components) ? incoming.components : []
   };
@@ -3696,7 +3744,6 @@ const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({
 // PPN is fixed for every sales invoice; a tenant may still override it explicitly
 // through company settings (ppn_rate > 0), otherwise 12% applies.
 const INVOICE_PPN_RATE = 12;
-const INVOICE_BANK = { name: 'BCA', account: '8820 1234 5678' };
 
 // Payment note printed on every invoice. The wording review asked for the
 // "kirim bukti transfer ke bagian keuangan" clause; profiles that still carry
@@ -3727,9 +3774,12 @@ function invoiceBank(profile) {
   const account = String(profile?.bank_account || '').trim();
   return {
     distributor: String(profile?.legal_name || '').trim(),
-    bank: bank || INVOICE_BANK.name,
-    account: account || INVOICE_BANK.account,
-    isDefaultAccount: !account
+    bank,
+    account,
+    // Never print a fabricated account number on a customer invoice: if the
+    // tenant has not configured its bank, the print view says so instead
+    // (QA E2E F1: dummy BCA 8820 1234 5678 appeared on a real invoice).
+    isDefaultAccount: !bank || !account
   };
 }
 
@@ -3987,8 +4037,11 @@ function renderInvoiceHtml(inv, profile) {
         <td class="num">${fmtIDR(numOr0(l.qty) * numOr0(l.unit_price))}</td>
       </tr>`).join('');
   const dummy = bank.isDefaultAccount
-    ? '<div class="tiny warn">Nomor rekening contoh (dummy) — atur di Pengaturan → Faktur</div>'
+    ? '<div class="tiny warn">Rekening tujuan belum diatur — hubungi bagian keuangan.</div>'
     : '';
+  const payBankRows = bank.isDefaultAccount ? '' : `
+        <div class="row"><span class="k">Bank</span><span class="v">${escapeHtml(bank.bank)}</span></div>
+        <div class="row"><span class="k">A/C No.</span><span class="v acct">${escapeHtml(bank.account)}</span></div>`;
   return `<!doctype html>
 <html lang="id"><head><meta charset="utf-8"/>
 <title>${escapeHtml(inv.inv_no)} — ${escapeHtml(distributor)}</title>
@@ -4047,8 +4100,8 @@ function renderInvoiceHtml(inv, profile) {
     <div class="top">
       <div>
         <div class="brand">${escapeHtml(distributor)}</div>
-        <div class="muted tiny">${escapeHtml(issuerAddress || 'Alamat perusahaan belum diisi')}</div>
-        <div class="muted tiny">NPWP: ${escapeHtml(profile?.npwp || '—')}</div>
+        ${issuerAddress ? `<div class="muted tiny">${escapeHtml(issuerAddress)}</div>` : ''}
+        ${profile?.npwp ? `<div class="muted tiny">NPWP: ${escapeHtml(profile.npwp)}</div>` : ''}
         <div class="muted tiny">${escapeHtml([profile?.phone, profile?.email].filter(Boolean).join(' · ') || '')}</div>
       </div>
       <div class="right">
@@ -4089,9 +4142,7 @@ function renderInvoiceHtml(inv, profile) {
     <div class="bottom">
       <div class="pay">
         <h3>Pembayaran</h3>
-        <div class="row"><span class="k">Nama Distributor</span><span class="v">${escapeHtml(distributor)}</span></div>
-        <div class="row"><span class="k">Bank</span><span class="v">${escapeHtml(bank.bank)}</span></div>
-        <div class="row"><span class="k">A/C No.</span><span class="v acct">${escapeHtml(bank.account)}</span></div>
+        <div class="row"><span class="k">Nama Distributor</span><span class="v">${escapeHtml(distributor)}</span></div>${payBankRows}
         ${dummy}
       </div>
       <div class="totals">
@@ -4168,9 +4219,25 @@ function advanceDeliveryNote(req, res, target) {
       movements.push(out.movement);
 
       if (out.prod?.is_serial) {
+        const wanted = numOr0(l.qty);
+        const inStock = v2Serials.filter((sr) => sr.sku === l.sku
+          && String(sr.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(sr, req));
+        if (inStock.length < wanted) {
+          // Selling a serialised unit without a serial breaks warranty/RMA
+          // traceability: register the missing units against this delivery note
+          // so every unit that leaves the warehouse has an identity.
+          registerMissingSerials(req, {
+            sku: l.sku,
+            prod: out.prod,
+            qty: wanted - inStock.length,
+            refDoc: sj.sj_number,
+            binCode: out.prod.bin_code,
+            unitCost: numOr0(l.unit_cost) || numOr0(out.prod.cost_price)
+          });
+        }
         v2Serials
           .filter((sr) => sr.sku === l.sku && String(sr.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(sr, req))
-          .slice(0, numOr0(l.qty))
+          .slice(0, wanted)
           .forEach((sr) => {
             sr.status = 'SHIPPED';
             sr.ref_doc_out = sj.sj_number;
