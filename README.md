@@ -101,6 +101,7 @@ node scripts/prove-r8-managerial.mjs <base>/api    # 22 checks — P&L basis, pe
 node scripts/prove-r9-analytics-math.mjs <base>/api # 16 checks — KPI maths (no server needed)
 node scripts/prove-qa3-round.mjs <base>/api       # 47 checks — SKU, adjustments, payments, PO/BOM guards
 node scripts/prove-qa4-round.mjs <base>/api       # 38 checks — debundle, placeholder profile, SO detail, waves
+node scripts/prove-run5-fixes.mjs <base>/api      # 15 checks — bulk PUT tenant scope, stock via PUT, opening serials
 npm test                                          # API suite + store durability + persistence e2e
 ```
 
