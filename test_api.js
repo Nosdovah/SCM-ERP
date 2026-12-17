@@ -224,19 +224,22 @@ async function runSuite() {
         method: 'POST',
         body: JSON.stringify({ name: 'QA SUPPLIER NUSANTARA', lead_time_days: 7, on_time_rate: '92%' })
       });
-      await request('/v2/assembly/boms', {
-        method: 'POST',
-        body: JSON.stringify({
-          target_sku: 'QA-PC-01',
-          name: 'QA PC Build',
-          labor_cost: 150000,
-          overhead_cost: 100000,
-          components: [
-            { component_sku: 'QA-CPU-01', qty: 1, scrap_pct: 1 },
-            { component_sku: 'QA-RAM-01', qty: 2, scrap_pct: 0.5 }
-          ]
-        })
-      });
+      const bomBody = {
+        target_sku: 'QA-PC-01',
+        name: 'QA PC Build',
+        labor_cost: 150000,
+        overhead_cost: 100000,
+        components: [
+          { component_sku: 'QA-CPU-01', qty: 1, scrap_pct: 1 },
+          { component_sku: 'QA-RAM-01', qty: 2, scrap_pct: 0.5 }
+        ]
+      };
+      const existingBom = listOf(await request('/v2/assembly/boms')).find((b) => b.target_sku === 'QA-PC-01');
+      if (existingBom) {
+        await request(`/v2/assembly/boms/${existingBom.id}`, { method: 'PUT', body: JSON.stringify(bomBody) });
+      } else {
+        await request('/v2/assembly/boms', { method: 'POST', body: JSON.stringify(bomBody) });
+      }
       const after = listOf(await request('/v2/master/products'));
       if (after.length < 3) throw new Error('fixtures were not persisted');
       if (!listOf(await request('/v2/assembly/boms')).length) throw new Error('BOM fixture missing');
