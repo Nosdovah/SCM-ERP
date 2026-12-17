@@ -24,6 +24,14 @@ import { getPool, emitChange, ensureLocalSchema } from './db.js';
 const COLLECTION_TABLE = 'v2_store';
 const HYDRATE_TTL_MS = 5000;
 
+// QA run 6 R1: a write handled by one Vercel lambda (e.g. SJ deliver creating
+// the AR invoice) stayed invisible on another lambda until its 5 s hydrate TTL
+// expired, so the immediate GET /ar-invoices or a stock read could be stale.
+// Every v2 request now asks the DB for the collected `updated_at` values and
+// re-hydrates as soon as any collection changed, instead of trusting the TTL.
+const remoteVersions = new Map(); // collection -> updated_at we last applied
+const tsOf = (v) => (v instanceof Date ? v.toISOString() : String(v ?? ''));
+
 /** optional Supabase client (hosted deployment only) */
 let supabase = null;
 
@@ -113,8 +121,32 @@ function isPgConnectionError(err) {
 
 export async function ensureReady() {
   const now = Date.now();
-  if (now - lastHydrateAt < HYDRATE_TTL_MS) return;
-  if (hydrateInFlight) return hydrateInFlight;
+  if (hydrateInFlight) {
+    try { await hydrateInFlight; } catch (err) { handleError(err, 'hydrate await'); }
+    return;
+  }
+
+  // Freshness probe: which collections changed in the DB since we last
+  // hydrated? `updated_at` is one timestamp per collection, so this is a tiny
+  // query that runs once per /api/v2 request.
+  let changedRemote = false;
+  const poolProbe = getPool();
+  if (poolProbe && pgAvailable) {
+    try {
+      const { rows } = await poolProbe.query(
+        `SELECT collection, updated_at FROM ${COLLECTION_TABLE}`
+      );
+      for (const row of rows || []) {
+        if (!row || !row.collection) continue;
+        if (remoteVersions.get(row.collection) !== tsOf(row.updated_at)) { changedRemote = true; break; }
+      }
+    } catch (err) {
+      if (isPgConnectionError(err)) pgAvailable = false;
+      else if (/does not exist/i.test(err?.message || '')) tableReady = false;
+      handleError(err, 'pg version probe');
+    }
+  }
+  if (!changedRemote && now - lastHydrateAt < HYDRATE_TTL_MS) return;
 
   hydrateInFlight = (async () => {
     const seen = new Set();
@@ -143,12 +175,14 @@ export async function ensureReady() {
           const pendingLocal = localJson != null && snapshot !== undefined && localJson !== snapshot;
           if (pendingLocal) {
             keptLocal.push(row.collection);
+            remoteVersions.set(row.collection, tsOf(row.updated_at));
             initialized.add(row.collection);
             seen.add(row.collection);
             continue;
           }
           applyValue(row.collection, row.data);
           persistedSnapshot.set(row.collection, JSON.stringify(row.data));
+          remoteVersions.set(row.collection, tsOf(row.updated_at));
           initialized.add(row.collection);
           seen.add(row.collection);
         }
@@ -189,8 +223,16 @@ export async function ensureReady() {
     lastHydrateAt = Date.now();
   })();
 
-  try { await hydrateInFlight; } catch (err) { handleError(err, 'hydrate await'); }
-  return hydrateInFlight;
+  const run = hydrateInFlight;
+  try {
+    await run;
+  } catch (err) {
+    handleError(err, 'hydrate await');
+  } finally {
+    // Without this the resolved promise stayed "in flight" forever, so the
+    // TTL re-hydrate (and the new freshness probe) could never run again.
+    if (hydrateInFlight === run) hydrateInFlight = null;
+  }
 }
 
 async function seedMissing(seen) {
@@ -335,15 +377,17 @@ async function persistNow() {
         // creates lost the last rows). If that happened, skip applyValue —
         // the mutation's queued persist folds the new rows in.
         const localJsonAtMerge = JSON.stringify(value);
+        const writtenAt = new Date().toISOString();
         await client.query(
           `INSERT INTO ${COLLECTION_TABLE} (collection, data, updated_at)
            VALUES ($1, $2::jsonb, $3)
            ON CONFLICT (collection)
            DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-          [name, mergedJson, new Date().toISOString()]
+          [name, mergedJson, writtenAt]
         );
         await client.query('COMMIT');
         persistedSnapshot.set(name, mergedJson);
+        remoteVersions.set(name, writtenAt);
         // Pull in rows created by other instances so the local cache matches DB.
         if (mergedJson !== localJsonAtMerge && JSON.stringify(value) === localJsonAtMerge) applyValue(name, merged);
         written += 1;

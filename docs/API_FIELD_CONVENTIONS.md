@@ -46,6 +46,16 @@ Server deterministik memakai order dan BOM milik order tersebut:
 - debundle ulang di atas `qty_built` ditolak (`ASM_DEBUNDLE_LIMIT` / `ASM_ALREADY_DEBUNDLED`);
 - order/SKU lain tidak pernah disimpan sebagai stok hardcoded.
 
+## Multi-tenant (`company_name`)
+- Tenant ditentukan oleh sesi login (klaim `company_name` pada token Bearer).
+  Nilai `company_name` yang dikirim di body/query adalah input klien dan **ditimpa** oleh tenant sesi
+  pada setiap request tulis (POST/PUT/PATCH/DELETE) — `GET` hanya menampilkan baris milik tenant sesi.
+- Akibatnya `POST/PUT /api/v2/master/products` dan koleksi lain tidak bisa menyisipkan baris ke katalog
+  tenant lain lewat `company_name`; baris tersimpan atas nama tenant pemanggil (QA run 6 H5).
+- Pembacaan pada koleksi (`products`, `ar_invoices`, mutasi stok, dll.) memeriksa `updated_at`
+  `v2_store` di setiap request `/api/v2`; instance yang menangani GET langsung me-refresh koleksi yang
+  berubah dari instance lain (QA run 6 R1).
+
 ## Master Data (products)
 - `PUT /api/v2/master/products` (bulk import/replace) hanya mengganti baris milik tenant pemanggil;
   baris tenant lain dipertahankan. Baris dengan `company_name` tenant lain ditolak `403 TENANT_FORBIDDEN`.
