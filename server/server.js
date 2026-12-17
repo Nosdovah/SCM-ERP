@@ -2394,6 +2394,46 @@ function registerMissingSerials(req, { sku, prod, qty, refDoc, binCode, unitCost
   return created;
 }
 
+// One-time/lazy repair for legacy stock entered before serial tracking worked:
+// every IN_STOCK serialised unit gets an identity tagged OPENING-BALANCE.
+app.post('/api/v2/inventory/serials/backfill', (req, res) => {
+  const existing = new Set(v2Serials.filter((s) => visibleTo(s, req)).map((s) => String(s.serial_no || '').toUpperCase()));
+  const result = [];
+  for (const prod of v2Products) {
+    if (!prod.is_serial || !visibleTo(prod, req)) continue;
+    const stock = numOr0(prod.stock);
+    const have = v2Serials.filter((s) => s.sku === prod.sku
+      && String(s.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK' && visibleTo(s, req)).length;
+    let need = Math.max(0, Math.ceil(stock) - have);
+    if (!need) continue;
+    let n = 1;
+    while (need > 0 && n < 100000) {
+      const serialNo = `SN-${prod.sku}-OPENING-BALANCE-${String(n).padStart(3, '0')}`;
+      n += 1;
+      if (existing.has(serialNo.toUpperCase())) continue;
+      existing.add(serialNo.toUpperCase());
+      const rec = {
+        id: `sn-${Date.now()}-${n}-${Math.floor(Math.random() * 1000)}`,
+        company_name: prod.company_name || req.companyName,
+        serial_no: serialNo,
+        sku: prod.sku,
+        product_name: prod.name,
+        status: 'IN_STOCK',
+        bin_code: prod.bin_code || 'PB-A-1-01',
+        ref_doc: 'OPENING-BALANCE',
+        unit_cost: numOr0(prod.cost_price),
+        auto_generated: true,
+        created_at: new Date().toISOString()
+      };
+      v2Serials.unshift(stampRow(rec, req));
+      result.push({ sku: prod.sku, serial_no: serialNo });
+      need -= 1;
+    }
+  }
+  audit(req, 'BACKFILL', 'serials', { created: result.length });
+  res.json({ created: result.length, serials: result });
+});
+
 app.get('/api/v2/inventory/transfers', (req, res) => {
   const trfMovements = scopeCompany(v2Movements, req).filter(m => m.movement_type.startsWith('TRF_'));
   res.json(trfMovements);
@@ -3085,16 +3125,38 @@ app.post('/api/v2/assembly/boms', (req, res) => {
   // Replacing by target_sku must stay inside the tenant: matching every company
   // meant a second tenant's BOM silently deleted the first tenant's recipe while
   // its assembly orders still pointed at it (QA run 7 #4).
-  const existing = v2BOMs.findIndex(b => visibleTo(b, req) && (b.target_sku || b.output_sku) === sku);
+  const sameTarget = v2BOMs
+    .map((b, idx) => ({ b, idx }))
+    .filter(({ b }) => visibleTo(b, req) && String(b.target_sku || b.output_sku || '').trim() === sku);
+  if (incoming.id && sameTarget.length && !sameTarget.some(({ b }) => String(b.id) === String(incoming.id))) {
+    // Two recipes for one output SKU silently produce two costs and a random
+    // winner at assembly time (QA outbound F6).
+    return res.status(409).json({
+      error: `A BOM for ${sku} already exists (${sameTarget[0].b.id}); update that recipe or use PUT /api/v2/assembly/boms/${sameTarget[0].b.id}`,
+      code: 'BOM_DUPLICATE_TARGET',
+      existing_id: sameTarget[0].b.id
+    });
+  }
+  const existing = sameTarget.length ? sameTarget[0].idx : -1;
   const recipe = {
     ...incoming,
+    target_sku: sku,
+    output_sku: incoming.output_sku || sku,
     company_name: req.companyName || incoming.company_name,
     id: incoming.id || (existing >= 0 ? v2BOMs[existing].id : `bom-${Date.now()}-${Math.floor(Math.random() * 100000)}`),
-    version: incoming.version || 'v1.0',
+    version: incoming.version || (existing >= 0 ? v2BOMs[existing].version : 'v1.0'),
     components: Array.isArray(incoming.components) ? incoming.components : []
   };
   if (existing >= 0) v2BOMs[existing] = recipe;
   else v2BOMs.unshift(recipe);
+  const winnerIdx = existing >= 0 ? existing : 0;
+  // Any legacy duplicate rows for this tenant+SKU are folded into the winner.
+  for (let i = v2BOMs.length - 1; i >= 0; i -= 1) {
+    const b = v2BOMs[i];
+    if (i !== winnerIdx && visibleTo(b, req) && String(b.target_sku || b.output_sku || '').trim() === sku) {
+      v2BOMs.splice(i, 1);
+    }
+  }
   res.status(201).json(recipe);
 });
 
@@ -3403,26 +3465,95 @@ app.post('/api/v2/assembly/debundle', (req, res) => {
 // --- MODULE 4: OUTBOUND / SALES & FULFILLMENT ENDPOINTS ---
 app.get('/api/v2/outbound/sales-orders', (req, res) => res.json(liveCompany(v2SalesOrders, req)));
 
+// Outbound QA round: an SO used to be a loose JSON bag. Lines without a price
+// fell back to the catalog only for the header, unknown SKUs were accepted,
+// duplicate SKU lines stayed split, and qty above stock looked fulfillable.
+// Normalise every write through one place so header and lines always agree.
+const SO_LOCKED_STATUSES = ['SHIPPED', 'DELIVERED', 'COMPLETED', 'VOID'];
+const SO_NOTE_FIELDS = new Set(['notes', 'note', 'internal_note', 'remarks', 'customer_notes']);
+function prepareSalesOrderItems(rawItems, req) {
+  if (!Array.isArray(rawItems) || !rawItems.length) {
+    return { error: { status: 400, body: { error: 'Sales order requires at least one item line', code: 'SO_NO_ITEMS' } } };
+  }
+  const merged = new Map();
+  const order = [];
+  for (const line of rawItems) {
+    const sku = String(line?.sku || line?.product_sku || '').trim();
+    if (!sku) return { error: { status: 400, body: { error: 'Every line needs a SKU', code: 'SO_LINE_NO_SKU' } } };
+    const qty = lineQty(line);
+    if (!(qty > 0)) {
+      return { error: { status: 400, body: { error: `qty for ${sku} must be greater than 0`, code: 'SO_LINE_BAD_QTY', sku } } };
+    }
+    const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+    if (!prod) {
+      return { error: { status: 400, body: { error: `SKU ${sku} does not exist in product master`, code: 'SO_LINE_BAD_SKU', sku } } };
+    }
+    let price = linePrice(line);
+    if (!(price > 0)) price = numOr0(prod.unit_price ?? prod.selling_price ?? prod.price);
+    if (!(price > 0)) {
+      return { error: { status: 400, body: { error: `No price for ${sku}: set unit_price on the line or product catalog`, code: 'SO_LINE_NO_PRICE', sku } } };
+    }
+    // Duplicate SKU lines are one order line, not two competing quantities.
+    if (merged.has(sku)) {
+      const prev = merged.get(sku);
+      prev.qty = numOr0(prev.qty) + qty;
+      prev.unit_price = price;
+      continue;
+    }
+    const stock = numOr0(prod.stock);
+    const next = {
+      ...line,
+      sku,
+      qty,
+      unit_price: price,
+      line_total: qty * price
+    };
+    if (next.price !== undefined) next.price = price;
+    if (qty > stock) {
+      next.backorder = true;
+      next.shortage = qty - stock;
+      next.stock_available = stock;
+    } else {
+      next.backorder = false;
+      next.shortage = 0;
+      next.stock_available = stock;
+    }
+    merged.set(sku, next);
+    order.push(next);
+  }
+  const items = order;
+  for (const line of items) {
+    const prod = v2Products.find((p) => p.sku === line.sku && visibleTo(p, req));
+    const stock = numOr0(prod?.stock);
+    line.line_total = numOr0(line.qty) * numOr0(line.unit_price);
+    line.stock_available = stock;
+    line.backorder = numOr0(line.qty) > stock;
+    line.shortage = line.backorder ? numOr0(line.qty) - stock : 0;
+  }
+  const total = items.reduce((acc, l) => acc + numOr0(l.line_total), 0);
+  if (!(total > 0)) {
+    return { error: { status: 400, body: { error: 'Sales order value is zero — set unit_price on the lines', code: 'SO_ZERO_VALUE' } } };
+  }
+  const shortages = items.filter((l) => l.backorder).map((l) => ({
+    sku: l.sku, requested: numOr0(l.qty), available: numOr0(l.stock_available), shortage: numOr0(l.shortage)
+  }));
+  return {
+    items,
+    total,
+    items_count: items.length,
+    has_shortage: shortages.length > 0,
+    backorder: shortages.length > 0,
+    shortages
+  };
+}
+
 app.post('/api/v2/outbound/sales-orders', (req, res) => {
   const b = req.body || {};
-  const items = Array.isArray(b.items) ? b.items : [];
-  if (!items.length) {
-    return res.status(400).json({ error: 'Sales order requires at least one item line', code: 'SO_NO_ITEMS' });
-  }
   if (!b.client_name && !b.client && !b.customer_name) {
     return res.status(400).json({ error: 'Sales order requires a client', code: 'SO_NO_CLIENT' });
   }
-  const badSoLine = items.find((l) => lineQty(l) <= 0);
-  if (badSoLine) {
-    return res.status(400).json({
-      error: `qty for ${badSoLine.sku || badSoLine.product_sku || '(no sku)'} must be greater than 0`,
-      code: 'SO_LINE_BAD_QTY'
-    });
-  }
-  const total = docTotal(items, (l) => numOr0(v2Products.find((p) => p.sku === (l.sku || l.product_sku))?.unit_price));
-  if (!(total > 0)) {
-    return res.status(400).json({ error: 'Sales order value is zero — set unit_price on the lines', code: 'SO_ZERO_VALUE' });
-  }
+  const prepared = prepareSalesOrderItems(b.items, req);
+  if (prepared.error) return res.status(prepared.error.status).json(prepared.error.body);
   const newSO = {
     id: `so-${Date.now()}`,
     so_number: b.so_number || `SO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -3435,10 +3566,13 @@ app.post('/api/v2/outbound/sales-orders', (req, res) => {
     // Documents need a creation stamp: aging and order-to-delivery read it, and a
     // missing created_at made same-day deliveries read as "0 hari" (QA run 7 #6).
     created_at: b.created_at || new Date().toISOString(),
-    items,
-    items_count: items.length,
-    total,
-    total_amount: total
+    items: prepared.items,
+    items_count: prepared.items_count,
+    total: prepared.total,
+    total_amount: prepared.total,
+    has_shortage: prepared.has_shortage,
+    backorder: prepared.backorder,
+    shortages: prepared.shortages
   };
   v2SalesOrders.unshift(newSO);
   res.status(201).json(newSO);
@@ -3465,6 +3599,9 @@ app.patch('/api/v2/outbound/sales-orders/:id/status', (req, res) => {
   const so = v2SalesOrders.find((s) => (s.id === req.params.id || s.so_number === req.params.id) && visibleTo(s, req));
   if (!so) return res.status(404).json({ error: 'Sales Order not found' });
   if (req.body?.status !== undefined) {
+    if (SO_LOCKED_STATUSES.includes(String(so.status || '').toUpperCase())) {
+      return res.status(409).json({ error: `Sales order is ${so.status} — status is locked`, code: 'SO_LOCKED' });
+    }
     const blocked = guardSoStatus(req.body.status);
     if (blocked) return res.status(blocked.status).json(blocked.body);
     so.status = String(req.body.status).toUpperCase();
@@ -4256,7 +4393,8 @@ function advanceDeliveryNote(req, res, target) {
     const { invoice, existing } = createArFromDeliveryNote(sj, req);
     const shippedSkus = new Set((sj.items || []).map((l) => l.sku));
     v2Serials
-      .filter((sr) => shippedSkus.has(sr.sku) && String(sr.status || '').toUpperCase() === 'SHIPPED' && visibleTo(sr, req))
+      .filter((sr) => shippedSkus.has(sr.sku) && String(sr.status || '').toUpperCase() === 'SHIPPED'
+        && String(sr.ref_doc_out || '') === String(sj.sj_number) && visibleTo(sr, req))
       .forEach((sr) => { sr.status = 'SOLD'; sr.sold_at = now; });
     sj.status = 'DELIVERED';
     sj.delivered_at = now;
@@ -4487,9 +4625,24 @@ app.delete('/api/v2/master/products/:id', (req, res) => {
     const o = v2ProductOperational[i];
     if (String(o.sku || '') === sku && (!o.company_name || o.company_name === row.company_name)) v2ProductOperational.splice(i, 1);
   }
+  // A deleted product must not leave orphan recipes behind (QA outbound F6).
+  let bomsRemoved = 0;
+  for (let i = v2BOMs.length - 1; i >= 0; i -= 1) {
+    const b = v2BOMs[i];
+    const sameTenant = !b.company_name || b.company_name === row.company_name;
+    if (!sameTenant) continue;
+    if (String(b.target_sku || b.output_sku || '') === sku) {
+      v2BOMs.splice(i, 1);
+      bomsRemoved += 1;
+    } else if (Array.isArray(b.components)) {
+      const before = b.components.length;
+      b.components = b.components.filter((c) => String(c.component_sku || c.sku || '') !== sku);
+      if (b.components.length !== before) b.updated_at = new Date().toISOString();
+    }
+  }
   v2Products.splice(idx, 1);
-  audit(req, 'DELETE', 'product', { sku, id: row.id, quotes_removed: quotesBefore - v2VendorPrices.length });
-  res.json({ deleted: true, product: row, quotes_removed: quotesBefore - v2VendorPrices.length });
+  audit(req, 'DELETE', 'product', { sku, id: row.id, quotes_removed: quotesBefore - v2VendorPrices.length, boms_removed: bomsRemoved });
+  res.json({ deleted: true, product: row, quotes_removed: quotesBefore - v2VendorPrices.length, boms_removed: bomsRemoved });
 });
 
 // Sales orders follow the same rule as the other documents: DELETE voids and
@@ -4527,15 +4680,77 @@ registerCollectionCrud({ route: '/api/v2/scm/purchase-orders', arr: v2PurchaseOr
 registerCollectionCrud({ route: '/api/v2/scm/goods-receipts', arr: v2GRNList, idKeys: ['id', 'gr_number'] });
 registerCollectionCrud({ route: '/api/v2/scm/vendor-prices', arr: v2VendorPrices, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/scm/rtv', arr: v2RTVCases, idKeys: ['id'] });
-registerCollectionCrud({ route: '/api/v2/assembly/boms', arr: v2BOMs, idKeys: ['id', 'target_sku'] });
+registerCollectionCrud({
+  route: '/api/v2/assembly/boms',
+  arr: v2BOMs,
+  idKeys: ['id', 'target_sku'],
+  guard: (req, cur, body) => {
+    if (body.target_sku === undefined && body.output_sku === undefined) return null;
+    const sku = String(body.target_sku || body.output_sku || '').trim();
+    const clash = v2BOMs.find((b) => b !== cur && visibleTo(b, req)
+      && String(b.target_sku || b.output_sku || '').trim() === sku);
+    if (clash) {
+      return {
+        status: 409,
+        body: {
+          error: `A BOM for ${sku} already exists (${clash.id})`,
+          code: 'BOM_DUPLICATE_TARGET',
+          existing_id: clash.id
+        }
+      };
+    }
+    return null;
+  }
+});
 registerCollectionCrud({ route: '/api/v2/assembly/orders', arr: v2AssemblyOrders, idKeys: ['id'] });
 registerCollectionCrud({
   route: '/api/v2/outbound/sales-orders',
   arr: v2SalesOrders,
   idKeys: ['id', 'so_number'],
   guard: (req, cur, body) => {
-    if (body.status === undefined) return null;
-    return guardSoStatus(body.status);
+    const locked = SO_LOCKED_STATUSES.includes(String(cur.status || '').toUpperCase());
+    if (locked) {
+      // A delivered order is an accounting document: only free-text notes stay
+      // editable, never values, lines or status (QA outbound F2).
+      const illegal = Object.keys(body).filter((k) => !SO_NOTE_FIELDS.has(k)
+        && !(k === 'company_name' && String(body[k]) === String(cur.company_name || '')));
+      if (illegal.length) {
+        return {
+          status: 409,
+          body: {
+            error: `Sales order is ${cur.status} — only notes can be edited`,
+            code: 'SO_LOCKED',
+            status: cur.status,
+            locked_fields: illegal
+          }
+        };
+      }
+      return null;
+    }
+    if (body.status !== undefined) {
+      const blocked = guardSoStatus(body.status);
+      if (blocked) return blocked;
+    }
+    // Never trust a client-computed header total: recompute from lines.
+    if (body.items !== undefined) {
+      const prepared = prepareSalesOrderItems(body.items, req);
+      if (prepared.error) return prepared.error;
+      body.items = prepared.items;
+      body.items_count = prepared.items_count;
+      body.total = prepared.total;
+      body.total_amount = prepared.total;
+      body.has_shortage = prepared.has_shortage;
+      body.backorder = prepared.backorder;
+      body.shortages = prepared.shortages;
+    } else {
+      // Header fields are derived; an edit that only renames the client must
+      // not desync total from the stored lines.
+      const base = Array.isArray(cur.items) ? cur.items : [];
+      body.items_count = base.length;
+      body.total = numOr0(cur.total ?? cur.total_amount);
+      body.total_amount = numOr0(cur.total ?? cur.total_amount);
+    }
+    return null;
   }
 });
 registerCollectionCrud({ route: '/api/v2/outbound/pick-tasks', arr: v2PickTasks, idKeys: ['id'] });
