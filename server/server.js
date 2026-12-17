@@ -4794,6 +4794,17 @@ app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
   if (amount > due) {
     return res.status(409).json({ error: `Payment exceeds outstanding balance ${due}`, code: 'PAY_OVERPAY', outstanding: due });
   }
+  // N3: Validate payment method
+  const rawMethod = req.body && req.body.method;
+  const validMethods = ['transfer', 'cash', 'giro'];
+  const method = rawMethod ? String(rawMethod).trim().toLowerCase() : '';
+  if (!validMethods.includes(method)) {
+    return res.status(400).json({
+      error: `Payment method is required and must be one of: ${validMethods.join(', ')}`,
+      code: 'PAY_BAD_METHOD',
+      valid_methods: validMethods
+    });
+  }
   const now = new Date().toISOString();
   bill.paid_amount = Math.round((paidAmount + amount) * 100) / 100;
   bill.balance = Math.max(0, Math.round((due - amount) * 100) / 100);
@@ -4810,11 +4821,11 @@ app.post('/api/v2/finance/ap-bills/:id/pay', (req, res) => {
     ref_bill_no: bill.bill_no,
     amount,
     currency: bill.currency || 'IDR',
-    method: (req.body && req.body.method) || 'transfer',
+    method,
     paid_at: now
   };
   v2Payments.unshift(stampRow(payRecord, req));
-  audit(req, 'PAY', 'ap_bills', { id: bill.id, bill_no: bill.bill_no, amount, balance: bill.balance, status: bill.status });
+  audit(req, 'PAY', 'ap_bills', { id: bill.id, bill_no: bill.bill_no, amount, balance: bill.balance, status: bill.status, payment_method: method });
   res.json({ success: true, message: `Payment recorded for ${bill.bill_no}`, bill, payment: payRecord, balance: bill.balance });
 });
 
@@ -4960,6 +4971,17 @@ app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
   if (amount > due) {
     return res.status(409).json({ error: `Payment exceeds outstanding balance ${due}`, code: 'PAY_OVERPAY', outstanding: due });
   }
+  // N3: Validate payment method
+  const rawMethod = req.body && req.body.method;
+  const validMethods = ['transfer', 'cash', 'giro'];
+  const method = rawMethod ? String(rawMethod).trim().toLowerCase() : '';
+  if (!validMethods.includes(method)) {
+    return res.status(400).json({
+      error: `Payment method is required and must be one of: ${validMethods.join(', ')}`,
+      code: 'PAY_BAD_METHOD',
+      valid_methods: validMethods
+    });
+  }
   const now = new Date().toISOString();
   inv.paid_amount = Math.round((paidAmount + amount) * 100) / 100;
   inv.balance = Math.max(0, Math.round((due - amount) * 100) / 100);
@@ -4976,11 +4998,11 @@ app.post('/api/v2/finance/ar-invoices/:id/pay', (req, res) => {
     ref_bill_id: inv.id,
     amount,
     currency: inv.currency || 'IDR',
-    method: (req.body && req.body.method) || 'transfer',
+    method,
     paid_at: now
   };
   v2Payments.unshift(stampRow(payRecord, req));
-  audit(req, 'PAY', 'ar_invoices', { id: inv.id, inv_no: inv.inv_no, amount, balance: inv.balance, status: inv.status });
+  audit(req, 'PAY', 'ar_invoices', { id: inv.id, inv_no: inv.inv_no, amount, balance: inv.balance, status: inv.status, payment_method: method });
   res.json({ success: true, invoice: inv, payment: payRecord, balance: inv.balance });
 });
 
