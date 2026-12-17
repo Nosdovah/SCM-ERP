@@ -329,6 +329,12 @@ async function persistNow() {
           merged = mergeCollection(baseline, value, latest);
         }
         const mergedJson = JSON.stringify(merged);
+        // Snapshot the local array as it was when `merged` was computed. A
+        // handler may mutate it while the INSERT/COMMIT awaits; re-applying
+        // `merged` afterwards would wipe those fresh writes (parallel product
+        // creates lost the last rows). If that happened, skip applyValue —
+        // the mutation's queued persist folds the new rows in.
+        const localJsonAtMerge = JSON.stringify(value);
         await client.query(
           `INSERT INTO ${COLLECTION_TABLE} (collection, data, updated_at)
            VALUES ($1, $2::jsonb, $3)
@@ -339,7 +345,7 @@ async function persistNow() {
         await client.query('COMMIT');
         persistedSnapshot.set(name, mergedJson);
         // Pull in rows created by other instances so the local cache matches DB.
-        if (mergedJson !== JSON.stringify(value)) applyValue(name, merged);
+        if (mergedJson !== localJsonAtMerge && JSON.stringify(value) === localJsonAtMerge) applyValue(name, merged);
         written += 1;
         emitChange(name);
       } catch (err) {

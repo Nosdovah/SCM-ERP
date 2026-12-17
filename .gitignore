@@ -38,3 +38,5 @@ blob-report/
 qa_screenshots/
 *.pdf
 .neon
+.vercel
+.env*

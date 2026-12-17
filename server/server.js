@@ -1682,6 +1682,16 @@ app.post('/api/v2/master/products', async (req, res) => {
 // Used to load a distributor catalogue (e.g. Inventory_List_Update) in one shot.
 // Accepts either a bare JSON array or { products: [...] }.
 // The v2Persistence middleware persists the collection (durable) before responding.
+//
+// QA run 5 C2: this handler used to do `v2Products.length = 0` — a bulk import
+// from ANY tenant wiped every other tenant's catalogue (orphaning their SO/SJ/
+// invoices). It is now scoped: only the caller's rows are replaced, rows that
+// carry another tenant's company_name are rejected 403, and other tenants'
+// rows are preserved byte-for-byte.
+// QA run 5 R2: stock may no longer change silently through this endpoint.
+// Existing SKUs must keep their current stock (409 STOCK_VIA_MUTATION_ONLY);
+// brand-new SKUs with stock > 0 get an ADJ_IN opening movement so the ledger
+// matches the balance.
 app.put('/api/v2/master/products', async (req, res) => {
   const body = req.body;
   const incoming = Array.isArray(body)
@@ -1695,15 +1705,39 @@ app.put('/api/v2/master/products', async (req, res) => {
   }
 
   const now = new Date().toISOString();
-  const normalized = incoming.map((p, i) => ({
-    ...p,
-    id: p.id || `prod-${String(i + 1).padStart(4, '0')}`,
-    sku: String(p.sku || '').trim(),
-    unit_price: Number(p.unit_price) || 0,
-    cost_price: Number(p.cost_price) || 0,
-    stock: Number(p.stock) || 0,
-    created_at: p.created_at || now
-  }));
+  const myCompany = req.companyName || null;
+  const myUpper = myCompany ? String(myCompany).trim().toUpperCase() : null;
+
+  // C2: reject rows that claim another tenant before anything is mutated.
+  for (const p of incoming) {
+    if (p && p.company_name && myUpper && String(p.company_name).trim().toUpperCase() !== myUpper) {
+      return res.status(403).json({
+        error: `Product ${p.sku || p.id || ''} belongs to another tenant`,
+        code: 'TENANT_FORBIDDEN',
+        sku: p.sku || null
+      });
+    }
+  }
+
+  const mine = scopeCompany(v2Products, req);
+  const mineBySku = new Map(mine.map((p) => [String(p.sku || '').toLowerCase(), p]));
+
+  const normalized = incoming.map((p, i) => {
+    const sku = String((p && p.sku) || '').trim();
+    const existing = mineBySku.get(sku.toLowerCase());
+    const hasStock = p && Object.prototype.hasOwnProperty.call(p, 'stock') && p.stock !== undefined;
+    return {
+      ...(p || {}),
+      id: (p && p.id) || (existing && existing.id) || `prod-${Date.now()}-${i}-${Math.floor(Math.random() * 100000)}`,
+      sku,
+      company_name: (p && p.company_name) || (existing && existing.company_name) || myCompany,
+      unit_price: Number(p && p.unit_price) || 0,
+      cost_price: Number(p && p.cost_price) || 0,
+      // R2: undefined stock means "keep the existing balance".
+      stock: hasStock ? (Number(p.stock) || 0) : (existing ? numOr0(existing.stock) : 0),
+      created_at: (p && p.created_at) || (existing && existing.created_at) || now
+    };
+  });
   if (normalized.some(p => !p.sku)) {
     return res.status(400).json({ error: 'Every product must have a non-empty sku', code: 'SKU_REQUIRED' });
   }
@@ -1716,12 +1750,53 @@ app.put('/api/v2/master/products', async (req, res) => {
     seenSku.add(key);
   }
 
-  // Replace the collection contents in place (keeps the stable reference used by
-  // every other handler) then let the middleware persist it before we respond.
-  v2Products.length = 0;
-  for (const p of normalized) v2Products.push(p);
+  // R2: stock moves only through the ledger (stock-setup / adjustments).
+  for (const p of normalized) {
+    const existing = mineBySku.get(p.sku.toLowerCase());
+    if (existing && numOr0(p.stock) !== numOr0(existing.stock)) {
+      return res.status(409).json({
+        error: `Stock for ${p.sku} cannot be changed via master PUT — use stock-setup or an adjustment movement`,
+        code: 'STOCK_VIA_MUTATION_ONLY',
+        sku: p.sku,
+        current_stock: numOr0(existing.stock),
+        requested_stock: numOr0(p.stock)
+      });
+    }
+  }
 
-  res.json({ replaced: true, count: v2Products.length });
+  // C2: replace only the caller's slice; every other tenant stays untouched.
+  const others = v2Products.filter((p) => !visibleTo(p, req));
+  const beforeBySku = new Map(mine.map((p) => [String(p.sku || '').toLowerCase(), p]));
+  const newRows = normalized.map((p) => {
+    const existing = beforeBySku.get(p.sku.toLowerCase());
+    return { ...(existing || {}), ...p };
+  });
+  v2Products.length = 0;
+  v2Products.push(...others, ...newRows);
+
+  // New SKUs with an opening balance get the ADJ_IN so master stock = ledger.
+  for (const p of newRows) {
+    const before = beforeBySku.get(p.sku.toLowerCase());
+    const opened = numOr0(p.stock);
+    if (!before && opened > 0) {
+      v2Movements.unshift(stampRow({
+        id: `mov-open-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        company_name: p.company_name || myCompany,
+        movement_type: 'ADJ_IN',
+        product_name: p.name,
+        sku: p.sku,
+        qty: opened,
+        bin_code: p.bin_code || 'PB-A-1-01',
+        ref_doc: `OPENING-${p.sku}`,
+        unit_cost: numOr0(p.cost_price),
+        note: 'Saldo awal produk baru (bulk import)',
+        created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+        created_by: myCompany || 'system'
+      }, req));
+    }
+  }
+
+  res.json({ replaced: true, count: newRows.length });
 });
 
 app.get('/api/v2/master/products/:id', (req, res) => {
@@ -1765,7 +1840,22 @@ app.put('/api/v2/master/products/:id', (req, res) => {
     return res.status(400).json({ error: 'name cannot be empty' });
   }
   if (body.name !== undefined) body.name = String(body.name).trim();
-  ['unit_price', 'cost_price', 'stock'].forEach((k) => {
+  if (body.stock !== undefined) {
+    // QA run 5 R2: the single-record edit must not bypass the ledger either.
+    const nextStock = Number(body.stock) || 0;
+    const curStock = numOr0(cur.stock);
+    if (nextStock !== curStock) {
+      return res.status(409).json({
+        error: `Stock for ${cur.sku} cannot be changed via master PUT — use stock-setup or an adjustment movement`,
+        code: 'STOCK_VIA_MUTATION_ONLY',
+        sku: cur.sku,
+        current_stock: curStock,
+        requested_stock: nextStock
+      });
+    }
+    delete body.stock;
+  }
+  ['unit_price', 'cost_price'].forEach((k) => {
     if (body[k] !== undefined) body[k] = Number(body[k]) || 0;
   });
   if (cur.is_serial === true && body.is_serial === false) {
@@ -2378,7 +2468,12 @@ app.post('/api/v2/inventory/serials', (req, res) => {
     || v2AssemblyOrders.some((o) => String(o.assembly_number).toUpperCase() === refDoc)
     || v2DeliveryNotes.some((d) => String(d.sj_number).toUpperCase() === refDoc)
     || v2PurchaseOrders.some((p) => String(p.po_number).toUpperCase() === refDoc);
-  if (!knownRef) {
+  // QA run 5 N2: legacy / opening stock has no GRN/ASM/SJ to point at, so its
+  // serials could never be registered (ref_doc OPENING-… → 404 SN_BAD_REF).
+  // Opening-family refs (OPENING-, REBASELINE-, SALDO-AWAL, OPENING-BALANCE)
+  // are legitimate source documents for pre-system stock.
+  const openingRef = /^(OPENING|REBASELINE|SALDO-AWAL)(-|$)/i.test(refDoc);
+  if (!knownRef && !openingRef) {
     return res.status(404).json({ error: `ref_doc ${ref} does not match any GRN, assembly order or delivery note`, code: 'SN_BAD_REF' });
   }
   if (v2Serials.some((s) => visibleTo(s, req) && String(s.serial_no).toUpperCase() === String(serialNo).toUpperCase())) {
