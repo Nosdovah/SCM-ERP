@@ -3,6 +3,8 @@
 
 Dokumentasi ini berisi panduan lengkap untuk memverifikasi, menguji, dan memantau backend REST API baik di lingkungan **Lokal (Localhost)** maupun setelah di-deploy ke **Vercel (Production)** dengan basis data **Supabase**.
 
+> **Nama field kanonik & alias:** lihat [docs/API_FIELD_CONVENTIONS.md](docs/API_FIELD_CONVENTIONS.md) untuk daftar field resmi per endpoint (SO, pick task/wave, debundle, inventory, finance, company profile).
+
 ---
 
 ## 1. Lingkungan & Base URL

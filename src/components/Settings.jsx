@@ -225,7 +225,12 @@ export default function Settings({ session, language }) {
           )}
           {billing?.billing && !billing.billing.complete && (
             <div id="billing-incomplete" style={{ padding: '0.9rem 1rem', marginBottom: '1rem', borderRadius: '0.5rem', backgroundColor: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: '0.82rem' }}>
-              Faktur belum lengkap — isi: <strong>{billing.billing.missing.join(', ')}</strong>
+              {billing.billing.missing?.length > 0 && (
+                <>Faktur belum lengkap — isi: <strong>{billing.billing.missing.join(', ')}</strong>. </>
+              )}
+              {billing.billing.placeholder_fields?.length > 0 && (
+                <>Masih ada data dummy/placeholder pada: <strong>{billing.billing.placeholder_fields.join(', ')}</strong>. Pengiriman &amp; cetak faktur diblokir sampai data asli diisi.</>
+              )}
             </div>
           )}
           {!billing ? (
