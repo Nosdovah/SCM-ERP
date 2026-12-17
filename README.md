@@ -102,6 +102,7 @@ node scripts/prove-r9-analytics-math.mjs <base>/api # 16 checks — KPI maths (n
 node scripts/prove-qa3-round.mjs <base>/api       # 47 checks — SKU, adjustments, payments, PO/BOM guards
 node scripts/prove-qa4-round.mjs <base>/api       # 38 checks — debundle, placeholder profile, SO detail, waves
 node scripts/prove-run5-fixes.mjs <base>/api      # 15 checks — bulk PUT tenant scope, stock via PUT, opening serials
+node scripts/prove-run6-fixes.mjs <base>/api [secondary]/api  # 13 checks — H5 body company_name, R1 cross-instance freshness
 npm test                                          # API suite + store durability + persistence e2e
 ```
 

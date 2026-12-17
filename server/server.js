@@ -1423,7 +1423,8 @@ function scopeCompany(arr, req) {
 // own COGS/GI ledger invisible to its own KPI (QA simulasi tenant leak).
 function stampRow(row, req) {
   if (!row) return row;
-  if (!row.company_name) row.company_name = req?.companyName || null;
+  if (req?.companyName) row.company_name = req.companyName;
+  else if (!row.company_name) row.company_name = null;
   return row;
 }
 
@@ -1520,8 +1521,11 @@ app.use('/api/v2', (req, res, next) => {
   const requested = req.query.company_name || req.headers['x-company'];
   req.companyName = claimed || (requested ? String(requested) : null);
   // Stamp writes with the caller's company so new records are tenant-tagged.
-  if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-      && !req.body.company_name && req.companyName) {
+  // QA run 6 H5: `company_name` in the body is client input and used to win
+  // over the session — a QA6 user POSTed a product with
+  // company_name "PT KOMPAKOM INTEGRASI MANDIRI" and it appeared in KOMPAKOM's
+  // catalogue. The authenticated tenant always wins: overwrite on every write.
+  if (req.companyName && req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
     req.body.company_name = req.companyName;
   }
   next();
@@ -1596,7 +1600,9 @@ app.post('/api/v2/master/products', async (req, res) => {
   // A product without a SKU is unreachable from every stock operation (QA run 8 H4).
   const sku = String(body.sku || '').trim();
   if (!sku) return res.status(400).json({ error: 'sku is required', code: 'SKU_REQUIRED' });
-  const owner = body.company_name || req.companyName;
+  // QA run 6 H5: the session tenant owns the row, never `body.company_name`.
+  const owner = req.companyName || body.company_name;
+  body.company_name = owner;
   const dup = v2Products.find((p) => visibleTo(p, req) && !p.deleted_at && String(p.sku || '').trim().toLowerCase() === sku.toLowerCase());
   if (dup) {
     return res.status(409).json({ error: `SKU "${sku}" already exists`, code: 'SKU_DUPLICATE', existing_id: dup.id });
@@ -1730,7 +1736,7 @@ app.put('/api/v2/master/products', async (req, res) => {
       ...(p || {}),
       id: (p && p.id) || (existing && existing.id) || `prod-${Date.now()}-${i}-${Math.floor(Math.random() * 100000)}`,
       sku,
-      company_name: (p && p.company_name) || (existing && existing.company_name) || myCompany,
+      company_name: myCompany || (p && p.company_name) || (existing && existing.company_name),
       unit_price: Number(p && p.unit_price) || 0,
       cost_price: Number(p && p.cost_price) || 0,
       // R2: undefined stock means "keep the existing balance".
@@ -1911,7 +1917,7 @@ function registerHierarchyCreate({ route, arr, label, idPrefix, codePrefix, vali
       ...body,
       name,
       code,
-      company_name: body.company_name || req.companyName || 'NOT ASSIGNED'
+      company_name: req.companyName || body.company_name || 'NOT ASSIGNED'
     };
     arr.push(row);
     audit(req, 'CREATE', route.replace('/api/v2/', '').replace(/\//g, '_'), { id: row.id, code });
