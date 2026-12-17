@@ -492,7 +492,7 @@ async function runSuite() {
       if (bad?.code !== 'PROFILE_BAD_PPN') throw new Error(`expected PROFILE_BAD_PPN, got ${bad?.code}`);
       const saved = await request('/v2/company/profile', {
         method: 'PUT',
-        body: JSON.stringify({ legal_name: 'QA BILLING PT', address: 'Jl. QA 1', npwp: '00.000.000.0-000.000', bank_name: 'BCA', bank_account: '0000000000', ppn_enabled: true, ppn_rate: 11 })
+        body: JSON.stringify({ legal_name: 'QA BILLING PT', address: 'Jl. QA 1', npwp: '01.234.567.8-901.000', bank_name: 'BCA', bank_account: '1234567890', ppn_enabled: true, ppn_rate: 11 })
       });
       if (saved.billing.complete !== true) throw new Error(`profile still incomplete: ${(saved.billing.missing || []).join(',')}`);
       if (num0(saved.ppn_rate) !== 11) throw new Error(`ppn_rate did not persist (${saved.ppn_rate})`);

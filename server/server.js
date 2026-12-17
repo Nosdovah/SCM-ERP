@@ -1231,6 +1231,7 @@ const v2GRNList = collection('goods_receipts');
 const v2QCInspections = collection('qc_inspections');
 const v2Payments = collection('payments');
 const v2PickTasks = collection('pick_tasks');
+const v2Waves = collection('waves');
 const v2PackTasks = collection('pack_tasks');
 const v2DeliveryNotes = collection('delivery_notes');
 const v2RTVCases = collection('rtv_cases');
@@ -3290,8 +3291,6 @@ app.post('/api/v2/assembly/orders', (req, res) => {
     const raw = (Number(c.qty) || 0) * (1 + (Number(c.scrap_pct) || 0) / 100) * qty;
     return acc + cost * wholeIfCounted(raw, compProd);
   }, 0);
-  const totalUnitHPP = materialTotal / qty + (Number(bom.labor_cost) || 0) + (Number(bom.overhead_cost) || 0);
-
   // Refuse to issue an order the warehouse cannot fulfil. Availability is
   // checked against the same scrap-inclusive, whole-unit quantity that
   // /complete will consume, so an order can't pass here and 409 later.
@@ -3507,63 +3506,237 @@ app.post('/api/v2/assembly/simulate', (req, res) => {
 });
 
 app.post('/api/v2/assembly/debundle', (req, res) => {
-  const { prebuilt_sku = 'PB-ARES-78X', target_serial = 'SN-ARES-PC-001' } = req.body;
-  const prebuilt = v2Products.find(p => p.sku === prebuilt_sku);
-  const prebuiltCost = Number(prebuilt?.cost_price) || 0;
+  const b = req.body || {};
+  const ref = String(b.assembly_number || b.assembly_id || b.order_id || '').trim();
+  const serialRef = String(b.target_serial || b.serial_no || b.serial || '').trim();
+  const requestedSku = String(b.prebuilt_sku || b.sku || '').trim();
 
-  if (prebuilt && (Number(prebuilt.stock) || 0) > 0) {
-    prebuilt.stock = (Number(prebuilt.stock) || 0) - 1;
+  // Resolve the actual completed assembly order. Debundling used to ignore the
+  // request and tear down a hardcoded PB-ARES-78X, consuming a different SKU's
+  // stock and returning the wrong components (QA run 2 O1).
+  let order = null;
+  if (ref) {
+    order = v2AssemblyOrders.find((o) => visibleTo(o, req)
+      && (String(o.id) === ref || String(o.assembly_number) === ref));
+  }
+  if (!order && serialRef) {
+    const serial = v2Serials.find((s) => s.serial_no === serialRef && visibleTo(s, req));
+    if (serial) {
+      order = v2AssemblyOrders.find((o) => visibleTo(o, req)
+        && (String(o.serial_generated) === serialRef
+          || (Array.isArray(o.serials) && o.serials.includes(serialRef))
+          || (serial.ref_doc && String(o.assembly_number) === String(serial.ref_doc))));
+    }
+  }
+  if (!order) {
+    return res.status(404).json({
+      error: 'Assembly order tidak ditemukan — kirim assembly_number atau serial rakitan yang valid',
+      code: 'ASM_ORDER_NOT_FOUND'
+    });
+  }
+  if (String(order.status || '').toUpperCase() !== 'COMPLETED') {
+    return res.status(409).json({
+      error: `${order.assembly_number} belum COMPLETED (status ${order.status || 'unknown'})`,
+      code: 'ASM_NOT_COMPLETED'
+    });
+  }
+  const prebuiltSku = String(order.sku || '').trim();
+  if (requestedSku && requestedSku !== prebuiltSku) {
+    return res.status(409).json({
+      error: `prebuilt_sku ${requestedSku} tidak sesuai dengan order ${order.assembly_number} (${prebuiltSku})`,
+      code: 'ASM_SKU_MISMATCH',
+      sku: prebuiltSku
+    });
+  }
+  const qtyBuilt = numOr0(order.qty_built ?? order.qty_to_build ?? order.qty) || 1;
+  const alreadyDebundled = numOr0(order.debundled_qty);
+  const remaining = Math.max(0, qtyBuilt - alreadyDebundled);
+  if (remaining <= 0) {
+    return res.status(409).json({
+      error: `${order.assembly_number} sudah seluruhnya dibongkar (${alreadyDebundled}/${qtyBuilt})`,
+      code: 'ASM_ALREADY_DEBUNDLED'
+    });
+  }
+  const qty = b.qty === undefined || b.qty === null || b.qty === '' ? 1 : Number(b.qty);
+  if (!Number.isFinite(qty) || !(qty > 0)) {
+    return res.status(400).json({ error: 'qty debundle harus lebih besar dari 0', code: 'ASM_BAD_QTY' });
+  }
+  if (qty > remaining) {
+    return res.status(409).json({
+      error: `qty debundle ${qty} melebihi sisa rakitan ${remaining} (${alreadyDebundled}/${qtyBuilt})`,
+      code: 'ASM_DEBUNDLE_LIMIT',
+      remaining
+    });
   }
 
-  const timeNow = new Date().toISOString().replace('T', ' ').substring(0, 16);
-  const refDoc = `DEBUNDLE-${target_serial}`;
-  const movements = [];
-
-  // ASM_OUT for the finished good being disassembled.
-  movements.push({
-    id: `mov-${Date.now()}-0`,
-    movement_type: 'ASM_OUT',
-    product_name: prebuilt?.name || prebuilt_sku,
-    sku: prebuilt_sku,
-    qty: -1,
-    bin_code: 'PB-A-1-01',
-    ref_doc: refDoc,
-    unit_cost: prebuiltCost,
-    created_at: timeNow,
-    created_by: 'Assembly Tech'
-  });
-
-  // Restore components WITH an ASM_IN journal per part (P2).
-  const bom = findBOM(prebuilt_sku, req);
-  (bom?.components || []).forEach((comp, i) => {
-    const compSku = comp.component_sku || comp.sku;
-    const part = v2Products.find(p => p.sku === compSku);
-    if (part) part.stock = (Number(part.stock) || 0) + (Number(comp.qty) || 0);
-    movements.push({
-      id: `mov-${Date.now()}-${i + 1}`,
-      movement_type: 'ASM_IN',
-      product_name: part?.name || comp.component_name || comp.name || compSku,
-      sku: compSku,
-      qty: Number(comp.qty) || 0,
-      bin_code: 'PB-A-1-01',
-      ref_doc: refDoc,
-      unit_cost: Number(part?.cost_price) || 0,
-      created_at: timeNow,
-      created_by: 'Assembly Tech'
+  const bom = findBOM(prebuiltSku, req);
+  if (!bom || !Array.isArray(bom.components) || !bom.components.length) {
+    return res.status(409).json({ error: `BOM untuk ${prebuiltSku} tidak ditemukan`, code: 'ASM_NO_BOM' });
+  }
+  const fgProd = v2Products.find((p) => p.sku === prebuiltSku && visibleTo(p, req));
+  if (!fgProd) return res.status(404).json({ error: `SKU ${prebuiltSku} tidak ditemukan`, code: 'ASM_SKU_NOT_FOUND' });
+  if (numOr0(fgProd.stock) < qty) {
+    return res.status(409).json({
+      error: `Stok ${prebuiltSku} tidak cukup untuk dibongkar (tersedia ${numOr0(fgProd.stock)}, diminta ${qty})`,
+      code: 'MOV_INSUFFICIENT_STOCK',
+      available: numOr0(fgProd.stock)
     });
+  }
+
+  const orderSerials = Array.isArray(order.serials) ? order.serials : [];
+  const eligibleSerials = [];
+  for (const serialNo of orderSerials) {
+    const sr = v2Serials.find((s) => s.serial_no === serialNo && visibleTo(s, req));
+    if (sr && String(sr.status || 'IN_STOCK').toUpperCase() === 'IN_STOCK') eligibleSerials.push(sr);
+  }
+  let pickedSerials = [];
+  if (serialRef) {
+    const exact = eligibleSerials.find((sr) => sr.serial_no === serialRef);
+    if (!exact) {
+      return res.status(409).json({
+        error: `Serial ${serialRef} tidak tersedia pada rakitan ${order.assembly_number}`,
+        code: 'ASM_SERIAL_NOT_AVAILABLE'
+      });
+    }
+    pickedSerials = [exact];
+    if (qty !== 1) {
+      // A specific serial identifies one physical unit; rest of the batch is
+      // not implicitly selected.
+      pickedSerials = eligibleSerials.slice(0, qty);
+      if (pickedSerials.length < qty) {
+        return res.status(409).json({ error: 'Serial tersedia tidak mencukupi', code: 'ASM_SERIAL_NOT_AVAILABLE' });
+      }
+    }
+  } else if (orderSerials.length) {
+    pickedSerials = eligibleSerials.slice(0, qty);
+    if (pickedSerials.length < qty) {
+      return res.status(409).json({
+        error: `Serial tersedia hanya ${pickedSerials.length}, diminta ${qty}`,
+        code: 'ASM_SERIAL_NOT_AVAILABLE'
+      });
+    }
+  } else if (fgProd.is_serial) {
+    return res.status(409).json({
+      error: `${order.assembly_number} tidak memiliki serial IN_STOCK untuk dibongkar`,
+      code: 'ASM_SERIAL_NOT_AVAILABLE'
+    });
+  }
+
+  const components = (bom.components || []).map((c) => {
+    const sku = String(c.component_sku || c.sku || '').trim();
+    const prod = v2Products.find((p) => p.sku === sku && visibleTo(p, req));
+    return {
+      sku,
+      prod,
+      qty: wholeIfCounted(numOr0(c.qty) * qty, prod),
+      cost: numOr0(c.cost) || numOr0(prod?.cost_price)
+    };
+  }).filter((c) => c.prod && c.qty > 0);
+  if (!components.length) {
+    return res.status(409).json({ error: 'BOM tidak memiliki komponen valid', code: 'ASM_NO_BOM_COMPONENTS' });
+  }
+
+  const now = new Date().toISOString().replace('T', ' ').substring(0, 16);
+  const refDoc = `DEBUNDLE-${order.assembly_number}`;
+  const movements = [];
+  const rollback = () => {
+    movements.forEach((m) => {
+      const prod = v2Products.find((x) => x.sku === m.sku && visibleTo(x, req));
+      if (prod) prod.stock = numOr0(prod.stock) - numOr0(m.qty);
+      const idx = v2Movements.findIndex((x) => x.id === m.id);
+      if (idx !== -1) v2Movements.splice(idx, 1);
+    });
+  };
+
+  const fgOut = applyStockMovement({
+    req,
+    sku: prebuiltSku,
+    qty,
+    direction: 'OUT',
+    type: 'ASM_OUT',
+    note: `Debundle ${order.assembly_number}`,
+    ref_doc: refDoc,
+    unit_cost: numOr0(fgProd.cost_price),
+    created_by: req.user?.email || 'Assembly Tech'
   });
-  for (const m of movements) v2Movements.unshift(stampRow(m, req));
+  if (fgOut.error) return res.status(fgOut.error.status).json(fgOut.error.body);
+  movements.push(fgOut.movement);
+
+  for (const c of components) {
+    const partIn = applyStockMovement({
+      req,
+      sku: c.sku,
+      qty: c.qty,
+      direction: 'IN',
+      type: 'ASM_IN',
+      note: `Debundle ${order.assembly_number}`,
+      ref_doc: refDoc,
+      unit_cost: c.cost,
+      created_by: req.user?.email || 'Assembly Tech'
+    });
+    if (partIn.error) {
+      rollback();
+      return res.status(partIn.error.status).json(partIn.error.body);
+    }
+    movements.push(partIn.movement);
+  }
+
+  for (const sr of pickedSerials) {
+    sr.status = 'DEBUNDLED';
+    sr.debundled_at = now;
+    sr.ref_doc_out = refDoc;
+  }
+  order.debundled_qty = alreadyDebundled + qty;
+  order.debundled_at = now;
+  order.debundle_status = order.debundled_qty >= qtyBuilt ? 'DEBUNDLED' : 'PARTIAL';
+  order.debundled_serials = [
+    ...(Array.isArray(order.debundled_serials) ? order.debundled_serials : []),
+    ...pickedSerials.map((s) => s.serial_no)
+  ];
 
   res.json({
     success: true,
-    message: `Prebuilt PC (${target_serial}) successfully disassembled. 7 spare parts returned to inventory.`,
+    message: `${qty} unit ${prebuiltSku} dari ${order.assembly_number} berhasil dibongkar; ${components.length} komponen dikembalikan.`,
+    assembly_number: order.assembly_number,
+    prebuilt_sku: prebuiltSku,
+    qty,
+    serials: pickedSerials.map((s) => s.serial_no),
+    components_restored: components.length,
     movements,
+    order,
     updated_products: v2Products
   });
 });
 
 // --- MODULE 4: OUTBOUND / SALES & FULFILLMENT ENDPOINTS ---
-app.get('/api/v2/outbound/sales-orders', (req, res) => res.json(liveCompany(v2SalesOrders, req)));
+function salesOrderLineTotal(line) {
+  return numOr0(line?.line_total ?? line?.total ?? numOr0(line?.qty) * linePrice(line));
+}
+function decorateSalesOrder(so) {
+  if (!so || !Array.isArray(so.items)) return so;
+  const total = numOr0(so.total ?? so.total_amount ?? so.grand_total ?? so.items.reduce((sum, l) => sum + salesOrderLineTotal(l), 0));
+  return {
+    ...so,
+    items: so.items.map((line) => ({ ...line, total: salesOrderLineTotal(line) })),
+    total,
+    total_amount: total
+  };
+}
+app.get('/api/v2/outbound/sales-orders', (req, res) => res.json(liveCompany(v2SalesOrders, req).map(decorateSalesOrder)));
+// QA run 2 O3: SO detail was never exposed, so the UI could only show the list.
+app.get('/api/v2/outbound/sales-orders/:id', (req, res) => {
+  const key = String(req.params.id || '').trim();
+  const so = v2SalesOrders.find((o) => visibleTo(o, req)
+    && (String(o.id) === key || String(o.so_number) === key || String(o.order_number) === key));
+  if (!so) return res.status(404).json({ error: 'Sales order not found', code: 'SO_NOT_FOUND' });
+  const out = decorateSalesOrder(so);
+  return res.json({
+    ...out,
+    so: out,
+    delivery_notes: liveCompany(v2DeliveryNotes, req).filter((d) => String(d.so_id || d.so_number || '') === String(so.id) || String(d.so_number || '') === String(so.so_number || '')),
+    ar_invoices: liveCompany(v2ArInvoices, req).filter((inv) => String(inv.so_id || inv.so_number || '') === String(so.id) || String(inv.so_number || '') === String(so.so_number || ''))
+  });
+});
 
 // Outbound QA round: an SO used to be a loose JSON bag. Lines without a price
 // fell back to the catalog only for the header, unknown SKUs were accepted,
@@ -3606,7 +3779,8 @@ function prepareSalesOrderItems(rawItems, req) {
       sku,
       qty,
       unit_price: price,
-      line_total: qty * price
+      line_total: qty * price,
+      total: qty * price
     };
     if (next.price !== undefined) next.price = price;
     if (qty > stock) {
@@ -3626,6 +3800,7 @@ function prepareSalesOrderItems(rawItems, req) {
     const prod = v2Products.find((p) => p.sku === line.sku && visibleTo(p, req));
     const stock = numOr0(prod?.stock);
     line.line_total = numOr0(line.qty) * numOr0(line.unit_price);
+    line.total = line.line_total;
     line.stock_available = stock;
     line.backorder = numOr0(line.qty) > stock;
     line.shortage = line.backorder ? numOr0(line.qty) - stock : 0;
@@ -3709,7 +3884,47 @@ app.patch('/api/v2/outbound/sales-orders/:id/status', (req, res) => {
   res.json(so);
 });
 
-app.get('/api/v2/outbound/pick-tasks', (req, res) => res.json(scopeCompany(v2PickTasks, req)));
+function isLegacyWaveTask(t) {
+  return /^wave-/.test(String(t?.id || ''))
+    || (!t?.pick_number && /^WAVE-BATCH-/.test(String(t?.batch_number || '')));
+}
+function migrateLegacyWaves() {
+  for (let i = v2PickTasks.length - 1; i >= 0; i--) {
+    if (!isLegacyWaveTask(v2PickTasks[i])) continue;
+    const [row] = v2PickTasks.splice(i, 1);
+    if (!v2Waves.some((w) => w.id === row.id)) {
+      v2Waves.unshift({ ...row, wave_number: row.wave_number || row.batch_number || row.id });
+    }
+  }
+}
+app.get('/api/v2/outbound/pick-tasks', (req, res) => {
+  migrateLegacyWaves();
+  return res.json(scopeCompany(v2PickTasks, req).filter((t) => !isLegacyWaveTask(t)));
+});
+app.get('/api/v2/outbound/waves', (req, res) => {
+  migrateLegacyWaves();
+  return res.json(scopeCompany(v2Waves, req));
+});
+app.post('/api/v2/outbound/waves', (req, res) => {
+  migrateLegacyWaves();
+  const b = req.body || {};
+  const orders = Array.isArray(b.order_ids) ? b.order_ids : [];
+  const now = Date.now();
+  const wave = {
+    id: `wave-${now}-${Math.floor(Math.random() * 1000)}`,
+    company_name: req.companyName,
+    wave_number: `WAVE-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    batch_number: b.batch_number || `WAVE-BATCH-${Math.floor(10 + Math.random() * 90)}`,
+    status: 'IN_PROGRESS',
+    assigned_orders: orders,
+    order_ids: orders,
+    total_lines: Number(b.total_lines) || orders.length || 0,
+    created_by: req.user?.email || null,
+    created_at: new Date().toISOString()
+  };
+  v2Waves.unshift(stampRow(wave, req));
+  res.status(201).json({ success: true, wave_task: wave, wave });
+});
 
 app.post('/api/v2/outbound/pick-tasks', (req, res) => {
   const b = req.body || {};
@@ -3794,18 +4009,26 @@ app.post('/api/v2/outbound/pick-tasks/:id/complete', (req, res) => {
   res.json({ success: true, pick_task: task });
 });
 
+// Backwards-compatible alias for older UI builds; waves now live in their own
+// collection and are exposed through /api/v2/outbound/waves (QA run 2 L2).
 app.post('/api/v2/outbound/pick-tasks/wave', (req, res) => {
-  const waveTask = {
-    id: `wave-${Date.now()}`,
+  migrateLegacyWaves();
+  const b = req.body || {};
+  const orders = Array.isArray(b.order_ids) ? b.order_ids : [];
+  const wave = {
+    id: `wave-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     company_name: req.companyName,
+    wave_number: `WAVE-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     batch_number: `WAVE-BATCH-${Math.floor(10 + Math.random() * 90)}`,
     status: 'IN_PROGRESS',
-    assigned_orders: req.body.order_ids || [],
-    total_lines: Number(req.body.total_lines) || (Array.isArray(req.body.order_ids) ? req.body.order_ids.length : 8),
+    assigned_orders: orders,
+    order_ids: orders,
+    total_lines: Number(b.total_lines) || orders.length || 0,
+    created_by: req.user?.email || null,
     created_at: new Date().toISOString()
   };
-  v2PickTasks.unshift(waveTask);
-  res.status(201).json({ success: true, wave_task: waveTask });
+  v2Waves.unshift(stampRow(wave, req));
+  res.status(201).json({ success: true, wave_task: wave, wave });
 });
 
 app.get('/api/v2/outbound/pack-tasks', (req, res) => res.json(scopeCompany(v2PackTasks, req)));
@@ -3948,9 +4171,29 @@ function companyProfile(req) {
   return created;
 }
 
+const PLACEHOLDER_TEXT_RE = /(dummy|contoh|example|sample)/i;
+function isPlaceholderBillingValue(field, value) {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  if (PLACEHOLDER_TEXT_RE.test(s)) return true;
+  // Templates such as 00.000.000.0-000.000 and 000000000000 are not real
+  // NPWP/account numbers. Treat them as placeholders so an invoice cannot be
+  // sent with a fabricated bank account (QA run 2 O2).
+  if ((field === 'npwp' || field === 'bank_account') && /^[0.\-\s/]+$/.test(s)) return true;
+  return false;
+}
 function profileBillingStatus(profile) {
   const missing = COMPANY_PROFILE_BILLING_FIELDS.filter((f) => !String(profile?.[f] || '').trim());
-  return { complete: missing.length === 0, missing };
+  const placeholderFields = ['legal_name', 'address', 'npwp', 'bank_name', 'bank_account']
+    .filter((f) => isPlaceholderBillingValue(f, profile?.[f]));
+  const placeholder = placeholderFields.length > 0;
+  return {
+    complete: missing.length === 0 && !placeholder,
+    missing,
+    placeholder,
+    placeholder_fields: placeholderFields,
+    ready_to_send: missing.length === 0 && !placeholder
+  };
 }
 
 // "NET 21" / "NET-45" / "14 hari" / COD → day count. A client's own terms must
@@ -4017,6 +4260,8 @@ function invoiceBank(profile) {
     // tenant has not configured its bank, the print view says so instead
     // (QA E2E F1: dummy BCA 8820 1234 5678 appeared on a real invoice).
     isDefaultAccount: !bank || !account
+      || isPlaceholderBillingValue('bank_name', bank)
+      || isPlaceholderBillingValue('bank_account', account)
   };
 }
 
@@ -4608,6 +4853,14 @@ function deliverInvoice(req, res, channel) {
   if (String(inv.status || '').toUpperCase() === 'VOID') {
     return res.status(409).json({ error: `${inv.inv_no} is void — nothing to send`, code: 'AR_VOID' });
   }
+  const billing = profileBillingStatus(companyProfile(req));
+  if (billing.placeholder) {
+    return res.status(409).json({
+      error: 'Profil perusahaan masih memakai data dummy/placeholder — faktur belum boleh dikirim. Perbarui Settings → Faktur & PPN terlebih dahulu.',
+      code: 'COMPANY_PROFILE_PLACEHOLDER',
+      placeholder_fields: billing.placeholder_fields
+    });
+  }
   const client = inv.client_id ? v2Clients.find((c) => c.id === inv.client_id && visibleTo(c, req)) : findClientByName(inv.client, req);
   const to = String((req.body && (req.body.to || req.body.email)) || inv.client_email || client?.email || '').trim();
   const via = String((req.body && req.body.channel) || channel || 'email').toLowerCase();
@@ -4647,6 +4900,14 @@ app.post('/api/v2/finance/ar-invoices/:id/notify', (req, res) => {
   if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
   if (String(inv.status || '').toUpperCase() === 'VOID') return res.status(409).json({ error: 'Invoice is void', code: 'AR_VOID' });
   if (String(inv.status || '').toLowerCase() === 'paid') return res.status(409).json({ error: 'Invoice is already paid', code: 'AR_ALREADY_PAID' });
+  const billing = profileBillingStatus(companyProfile(req));
+  if (billing.placeholder) {
+    return res.status(409).json({
+      error: 'Profil perusahaan masih memakai data dummy/placeholder — pengingat faktur belum boleh dikirim.',
+      code: 'COMPANY_PROFILE_PLACEHOLDER',
+      placeholder_fields: billing.placeholder_fields
+    });
+  }
   inv.reminder_count = numOr0(inv.reminder_count) + 1;
   inv.last_reminder_at = new Date().toISOString();
   audit(req, 'NOTIFY', 'ar_invoices', { id: inv.id, reminder: inv.reminder_count });
@@ -4658,9 +4919,17 @@ app.get('/api/v2/finance/ar-invoices/:id/print', (req, res) => {
   const inv = findArInvoice(req.params.id, req);
   if (!inv) return res.status(404).json({ error: 'AR Invoice not found', code: 'AR_NOT_FOUND' });
   const profile = companyProfile(req);
+  const billing = profileBillingStatus(profile);
+  if (billing.placeholder && String(req.query.preview || '') !== '1') {
+    return res.status(409).json({
+      error: 'Profil perusahaan masih memakai data dummy/placeholder — cetak faktur diblokir. Perbarui Settings → Faktur & PPN, atau tambahkan ?preview=1 untuk pratinjau internal.',
+      code: 'COMPANY_PROFILE_PLACEHOLDER',
+      placeholder_fields: billing.placeholder_fields
+    });
+  }
   const view = arBillingView(inv, req);
   if (String(req.query.format || '').toLowerCase() === 'json') {
-    return res.json({ invoice: view, issuer: profile, billing: profileBillingStatus(profile), html_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print` });
+    return res.json({ invoice: view, issuer: profile, billing, html_url: `/api/v2/finance/ar-invoices/${encodeURIComponent(inv.id)}/print` });
   }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
@@ -4922,6 +5191,7 @@ registerCollectionCrud({
   }
 });
 registerCollectionCrud({ route: '/api/v2/outbound/pick-tasks', arr: v2PickTasks, idKeys: ['id'] });
+registerCollectionCrud({ route: '/api/v2/outbound/waves', arr: v2Waves, idKeys: ['id'] });
 registerCollectionCrud({ route: '/api/v2/outbound/pack-tasks', arr: v2PackTasks, idKeys: ['id'] });
 registerCollectionCrud({
   route: '/api/v2/outbound/delivery-notes',
@@ -5153,6 +5423,7 @@ app.get('/api/v2/managerial/worker-performance', (req, res) => {
   };
 
   for (const t of scopeCompany(v2PickTasks, req)) {
+    if (isLegacyWaveTask(t)) continue;
     const status = String(t.status || '').toUpperCase();
     const done = /COMPLETED|DONE|PICKED/.test(status) || (numOr0(t.qty) > 0 && numOr0(t.picked_qty) >= numOr0(t.qty));
     if (!done || !inRange(t.completed_at || t.created_at)) continue;
@@ -5512,7 +5783,7 @@ async function repairLegacyFractionalStock() {
 // timestamp at 00:00 of the known date and flag it, so every row has a start.
 async function repairLegacyDocumentTimestamps() {
   if (process.env.SKIP_TIMESTAMP_REPAIR === '1') return { skipped: true };
-  try { await ensureReady(); } catch (err) { return { error: 'hydrate' }; }
+  try { await ensureReady(); } catch { return { error: 'hydrate' }; }
   let fixedSo = 0;
   for (const so of v2SalesOrders) {
     if (so.created_at) continue;
@@ -5539,7 +5810,7 @@ async function repairLegacyDocumentTimestamps() {
 }
 
 async function repairLegacyInvoiceTotals() {
-  try { await ensureReady(); } catch (err) { return { error: 'hydrate' }; }
+  try { await ensureReady(); } catch { return { error: 'hydrate' }; }
   const broken = v2ArInvoices.filter((a) => a.total == null || a.dpp == null || a.tax_amount == null || a.balance == null);
   if (!broken.length) return { count: 0 };
   for (const inv of broken) {
