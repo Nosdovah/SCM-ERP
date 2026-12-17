@@ -229,6 +229,71 @@ export async function persistAll() {
   return run;
 }
 
+// Row identity used by the three-way merge. Every collection row carries an id
+// (or sku/code); rows without one fall back to their JSON text.
+function mergeKey(item) {
+  if (item && typeof item === 'object') {
+    const k = item.id ?? item.sku ?? item.code ?? item.serial_no;
+    if (k != null && String(k) !== '') return `id:${String(k)}`;
+  }
+  return `json:${JSON.stringify(item)}`;
+}
+
+// Three-way merge for multi-instance deployments: `baseline` is the copy this
+// instance last hydrated/persisted, `local` its current (mutated) copy and
+// `latest` what the database holds now. Only what this instance actually
+// changed relative to baseline (added / updated / removed rows) is applied to
+// latest, so writes from another Vercel lambda that this instance never saw
+// are preserved instead of being clobbered by a stale whole-collection snapshot
+// (QA E2E F2: documents returned 201 then vanished minutes later).
+function keyedList(list) {
+  const seen = new Map();
+  return list.map((it) => {
+    const base = mergeKey(it);
+    const n = seen.get(base) || 0;
+    seen.set(base, n + 1);
+    // Duplicate ids inside a collection (e.g. two rows created in the same
+    // millisecond) must stay distinct rows, so disambiguate by occurrence.
+    return [`${base}#${n}`, it];
+  });
+}
+
+function mapOf(list) {
+  return new Map(keyedList(list).map(([k, it]) => [k, JSON.stringify(it)]));
+}
+
+export function mergeCollection(baseline, local, latest) {
+  if (!Array.isArray(local) || !Array.isArray(latest)) return local;
+  const base = Array.isArray(baseline) ? baseline : latest;
+  const baseMap = mapOf(base);
+  const localEntries = keyedList(local);
+  const localMap = new Map(localEntries.map(([k, it]) => [k, JSON.stringify(it)]));
+  const latestEntries = keyedList(latest);
+  const latestMap = new Map(latestEntries.map(([k, it]) => [k, JSON.stringify(it)]));
+
+  const removed = new Set();
+  for (const key of baseMap.keys()) if (!localMap.has(key)) removed.add(key);
+
+  const changed = new Map(); // key -> local item
+  for (const [key, it] of localEntries) {
+    const json = JSON.stringify(it);
+    if (baseMap.get(key) !== json && latestMap.get(key) !== json) changed.set(key, it);
+  }
+
+  const merged = [];
+  for (const [key, it] of latestEntries) {
+    if (removed.has(key)) continue;
+    if (changed.has(key)) merged.push(changed.get(key));
+    else merged.push(it);
+  }
+  // New rows keep the local order (callers unshift, so newest comes first).
+  const added = [];
+  for (const [key, it] of localEntries) {
+    if (changed.has(key) && !latestMap.has(key)) added.push(it);
+  }
+  return [...added, ...merged];
+}
+
 async function persistNow() {
   const pool = getPool();
 
@@ -245,24 +310,46 @@ async function persistNow() {
   // --- PostgreSQL primary path -------------------------------------------------
   if (pool && pgAvailable) {
     await ensureTable(pool);
+    let client = null;
     for (const { name, value } of changed) {
       try {
-        await pool.query(
+        if (!client) client = await pool.connect();
+        const prevJson = persistedSnapshot.get(name);
+        await client.query('BEGIN');
+        // Lock the row so two lambdas writing the same collection serialise:
+        // the second one merges onto the first one's result.
+        const { rows } = await client.query(
+          `SELECT data FROM ${COLLECTION_TABLE} WHERE collection = $1 FOR UPDATE`,
+          [name]
+        );
+        const latest = rows.length ? rows[0].data : undefined;
+        let merged = value;
+        if (Array.isArray(value) && Array.isArray(latest)) {
+          const baseline = prevJson !== undefined ? JSON.parse(prevJson) : latest;
+          merged = mergeCollection(baseline, value, latest);
+        }
+        const mergedJson = JSON.stringify(merged);
+        await client.query(
           `INSERT INTO ${COLLECTION_TABLE} (collection, data, updated_at)
            VALUES ($1, $2::jsonb, $3)
            ON CONFLICT (collection)
            DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-          [name, JSON.stringify(value), new Date().toISOString()]
+          [name, mergedJson, new Date().toISOString()]
         );
-        persistedSnapshot.set(name, JSON.stringify(value));
+        await client.query('COMMIT');
+        persistedSnapshot.set(name, mergedJson);
+        // Pull in rows created by other instances so the local cache matches DB.
+        if (mergedJson !== JSON.stringify(value)) applyValue(name, merged);
         written += 1;
         emitChange(name);
       } catch (err) {
+        if (client) { try { await client.query('ROLLBACK'); } catch { /* ignore */ } }
         handleError(err, `pg persist:${name}`);
         if (isPgConnectionError(err)) pgAvailable = false;
         else if (/does not exist/i.test(err?.message || '')) tableReady = false;
       }
     }
+    if (client) { try { client.release(); } catch { /* ignore */ } }
     if (written) lastHydrateAt = Date.now();
     return { mode: currentMode(), written };
   }
